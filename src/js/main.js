@@ -738,6 +738,20 @@ function renderEpisodeGrid(anime, meta) {
 // re-hit AniList every time — a plain title->info map, cleared on reload.
 const animeInfoCache = new Map();
 
+// AniList info for a bare title (null if not found), retrying with a
+// simplified title, through animeInfoCache.
+async function cachedAnimeInfo(title) {
+  let info = animeInfoCache.get(title);
+  if (info !== undefined) return info;
+  info = await api.getAnimeInfo(title);
+  if (!info) {
+    const simplified = simplifyTitle(title);
+    if (simplified && simplified !== title) info = await api.getAnimeInfo(simplified);
+  }
+  animeInfoCache.set(title, info || null);
+  return info || null;
+}
+
 // `anime` is either a full AniList record (Browse/Home/Trending/Spotlight/
 // palette results already carry synopsis/genres/episodes) or just a bare
 // { title } (Continue Watching, Recent Episodes) — the latter gets enriched
@@ -771,26 +785,18 @@ async function selectAnime(anime) {
     return;
   }
   try {
-    let info = animeInfoCache.get(anime.title);
-    if (info === undefined) {
-      info = await api.getAnimeInfo(anime.title);
-      if (!info) {
-        const simplified = simplifyTitle(anime.title);
-        if (simplified && simplified !== anime.title) {
-          info = await api.getAnimeInfo(simplified);
-        }
-      }
-      animeInfoCache.set(anime.title, info || null);
-    }
+    const info = await cachedAnimeInfo(anime.title);
     if (info) {
       container.innerHTML = mediaDetailsHtml({ ...info, title: anime.title }, animeSubParts(info), info.synopsis);
       setDetailsBackdrop('details-backdrop', info.image_url);
-      // Only `status` is copied onto the shared `anime` object (used later by
-      // startPlayback to pick the resolve_anime disambiguation strategy) —
-      // NOT `episodes`, since for these shallow entry points episodeNum is
-      // already a real (not local 1..N) episode number, and setting
-      // anime.episodes would wrongly trigger the local->real remap below.
+      // Only `status` (used later by startPlayback to pick the resolve_anime
+      // disambiguation strategy) and the cover (shown on the Watching page,
+      // saved into Continue Watching) are copied onto the shared `anime`
+      // object — NOT `episodes`, since for these shallow entry points
+      // episodeNum is already a real (not local 1..N) episode number, and
+      // setting anime.episodes would wrongly trigger the local->real remap.
       anime.status = info.status;
+      anime.image_url ||= info.image_url;
       renderEpisodeGrid(anime, info);
       wireWishlistButton('anime-wishlist-btn', { id: anime.title, kind: 'anime', title: anime.title, image_url: info.image_url });
       loadAnimeRecommendations(info.id);
@@ -2389,6 +2395,17 @@ function selectEpisode(anime, episodeNum, quality, episodeNumbers, backOverride)
   });
   if (anime.id) loadWatchAnimeRecs(anime.id);
   else renderWatchRecs([], null, null);
+  if (!anime.image_url) fillMissingAnimeCover(anime);
+}
+
+// A Continue Watching entry saved before the cover was known has none, and
+// every resume would save it back the same way. Look it up once: the poster
+// card shows it now, and the entry stores it the next time playback starts.
+async function fillMissingAnimeCover(anime) {
+  const info = await cachedAnimeInfo(anime.title).catch(() => null);
+  if (!info?.image_url || pendingPlay?.anime !== anime) return;
+  anime.image_url = info.image_url;
+  document.getElementById('watch-poster-img').style.backgroundImage = `url('${info.image_url}')`;
 }
 
 // backOverride: { target, label } — see selectSeriesEpisodeToWatch.
