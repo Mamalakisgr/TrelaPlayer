@@ -503,12 +503,8 @@ pub(crate) fn spawn_mpv(
     if let Some(start) = start_seconds {
         sidecar = sidecar.arg(format!("--start={start}"));
     }
-    let session = crate::embed::begin(app, std::time::Duration::from_secs(20));
+    let session = crate::embed::begin(app, std::time::Duration::from_secs(20), Some(watch_id));
     sidecar = sidecar.args(session.mpv_args());
-    let tracking = crate::mpv_progress::TrackingSetup::new(&session.pipe);
-    if let Some(setup) = &tracking {
-        sidecar = sidecar.args(setup.mpv_args());
-    }
     if url.starts_with("http://") || url.starts_with("https://") {
         // mpv's default demuxer cache (150MiB forward / 50MiB back) is sized
         // for local files, not a multi-GB remote episode — that thin a
@@ -550,11 +546,13 @@ pub(crate) fn spawn_mpv(
     }
     sidecar = sidecar.arg(url);
 
-    let (rx, _child) = sidecar.spawn().map_err(|e| {
+    let (mut rx, _child) = sidecar.spawn().map_err(|e| {
         crate::embed::abandon(app, &session);
         format!("Failed to launch mpv: {}", e)
     })?;
-    crate::mpv_progress::track(app.clone(), rx, tracking, watch_id);
+    // Drained so mpv never blocks on a full stdout/stderr pipe. Progress is
+    // reported by the embedded player's watcher (embed.rs), not from here.
+    tauri::async_runtime::spawn(async move { while rx.recv().await.is_some() {} });
     Ok(())
 }
 

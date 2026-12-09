@@ -37,7 +37,6 @@ export const api = {
   getAniCliVersion: () => invoke('get_ani_cli_version', {}),
   // Streams its output as 'anime-setup-log' events while it runs.
   setupAnimeTools: () => invoke('setup_anime_tools', {}),
-  updateMovieboxTui: () => invoke('update_moviebox_tui', {}),
   getMovieboxTuiVersion: () => invoke('get_moviebox_tui_version', {}),
   // page starts at 1; returns { results, has_more } so the UI can offer
   // "Load more" instead of silently capping results at one page.

@@ -71,7 +71,7 @@ fn strip_ansi(s: &str) -> String {
 // which has to stay free to pump the embedded video window.
 #[tauri::command(async)]
 pub fn watch_episode(app: AppHandle, query: &str, index: u32, episode: &str, quality: &str) -> Result<String, String> {
-    let session = crate::embed::begin(&app, Duration::from_secs(90));
+    let session = crate::embed::begin(&app, Duration::from_secs(90), None);
     let result = run_ani_cli(&session, query, index, episode, quality);
     if result.is_err() {
         crate::embed::abandon(&app, &session);
@@ -240,118 +240,4 @@ pub async fn setup_anime_tools(app: AppHandle) -> Result<String, String> {
 #[tauri::command]
 pub fn get_moviebox_tui_version() -> String {
     env!("MOVIEBOX_TUI_VERSION").to_string()
-}
-
-// Unlike ani-cli, moviebox-tui isn't shelled out to at runtime — it's a Rust
-// crate compiled directly into this binary (see src-tauri/Cargo.toml). A
-// running process can't hot-swap its own statically-linked code, so this
-// can't make Trela use a new version by itself; what it *can* do is bump
-// Cargo.lock to the newest version Cargo.toml allows ("0.1.14" is a `^0.1.14`
-// requirement, so any 0.1.x >= 14), same as running it by hand. Only works
-// from a source checkout with cargo on PATH — there's no Cargo.toml to update
-// once Trela is packaged/installed, and that failure mode is reported as a
-// normal error.
-//
-// Plain `cargo update --package moviebox-tui` is not enough: it only lets
-// moviebox-tui itself move and keeps every one of its dependencies locked, so
-// a release that needs a newer dependency (0.1.30 needs zip 9 and scraper
-// 0.29) is silently skipped — cargo just prints "Unchanged moviebox-tui
-// v0.1.26 (available: v0.1.30)". So this asks cargo (dry run) which version is
-// available, then `--precise`s to it, which also moves exactly the
-// dependencies that version needs and nothing else (`--recursive` would bump
-// ~170 packages, Tauri's included).
-//
-// Verified live against this exact dependency: 0.1.14 -> 0.1.15 removed
-// `releases_to_moviebox_json`, breaking fourkhdhub.rs, despite being a
-// semver-"compatible" 0.x bump. A 0.x crate cannot be trusted not to do that
-// again, so this checks the new version actually compiles before reporting
-// success, and restores the previous Cargo.lock if not — leaving the tree
-// broken after a Settings-page button click is worse than just telling the
-// user the new release needs code changes first. A byte-for-byte restore, not
-// `--precise <old>`: that would put moviebox-tui back but leave the
-// dependencies the new version pulled in.
-#[tauri::command]
-pub fn update_moviebox_tui() -> Result<String, String> {
-    let cargo_exe = if cfg!(target_os = "windows") { "cargo.exe" } else { "cargo" };
-    // Each cargo call relies on finding src-tauri/Cargo.toml from the current
-    // directory — true when launched via `cargo tauri dev` from src-tauri
-    // itself, but not guaranteed for every source-checkout launch path (a
-    // desktop shortcut, an IDE run config, `tauri dev` from the repo root).
-    // CARGO_MANIFEST_DIR is a compile-time constant that always points at
-    // src-tauri regardless of the *running* process's cwd, so pin it
-    // explicitly instead of trusting an inherited cwd.
-    let manifest_dir = env!("CARGO_MANIFEST_DIR");
-    // (succeeded, stderr) — cargo writes its progress and errors to stderr.
-    let cargo = |args: &[&str]| -> Result<(bool, String), String> {
-        let output = command(cargo_exe)
-            .args(args)
-            .current_dir(manifest_dir)
-            .output()
-            .map_err(|e| format!("Failed to run cargo (this only works from a source checkout): {}", e))?;
-        Ok((output.status.success(), strip_ansi(&String::from_utf8_lossy(&output.stderr))))
-    };
-    let failed = |what: &str, text: String| if text.is_empty() { format!("{what} failed") } else { text };
-
-    let (ok, plan) = cargo(&["update", "--package", "moviebox-tui", "--dry-run", "--verbose"])?;
-    if !ok {
-        return Err(failed("cargo update --dry-run", plan));
-    }
-    // Whether there's anything newer has to be read off moviebox-tui's own
-    // line, not off stderr being empty: a no-op still writes "Updating
-    // crates.io index" and "Locking 0 packages". That line is "Updating
-    // moviebox-tui v0.1.26 -> v0.1.30" when nothing blocks it, and "Unchanged
-    // moviebox-tui v0.1.26 (available: v0.1.30)" when it needs newer
-    // dependencies (possibly with ", requires Rust 1.xx" inside the parens).
-    let versions = plan.lines().find_map(|line| {
-        let line = line.trim();
-        let (old, new) = match line.strip_prefix("Updating moviebox-tui ") {
-            Some(rest) => rest.split_once(" -> ")?,
-            None => {
-                let (old, available) = line.strip_prefix("Unchanged moviebox-tui ")?.split_once(" (available: ")?;
-                (old, available.split([',', ')']).next()?)
-            }
-        };
-        Some((old.trim().trim_start_matches('v').to_string(), new.trim().trim_start_matches('v').to_string()))
-    });
-    let Some((old_version, new_version)) = versions else {
-        return Ok("moviebox-tui is already at the latest version Cargo.toml allows.".to_string());
-    };
-
-    let lock_path = std::path::Path::new(manifest_dir).join("Cargo.lock");
-    let saved_lock = std::fs::read(&lock_path).map_err(|e| format!("Couldn't read Cargo.lock to back it up: {e}"))?;
-    let (ok, update_text) = cargo(&["update", "--package", "moviebox-tui", "--precise", &new_version])?;
-    if !ok {
-        return Err(failed("cargo update", update_text));
-    }
-
-    // Keep cargo's output rather than reducing it to a success bit: "doesn't
-    // compile" with nothing else left the user no way to see what broke, and
-    // made a cargo that failed to launch indistinguishable from code that
-    // genuinely doesn't build.
-    let check_detail = match cargo(&["check", "--package", "trela"]) {
-        Ok((true, _)) => return Ok(format!("{}\n\nRebuild and restart Trela for this to take effect.", update_text.trim())),
-        Ok((false, text)) => {
-            // Keep the "-->" location lines alongside the "error" headlines:
-            // "this method takes 2 arguments but 1 was supplied" is close to
-            // useless without the file and line it happened in, which is what
-            // the first report of this actually looked like.
-            let errors: Vec<&str> = text.lines().filter(|l| l.starts_with("error") || l.trim_start().starts_with("--> ")).take(12).collect();
-            if errors.is_empty() {
-                let tail: Vec<&str> = text.lines().rev().take(10).collect();
-                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
-            } else {
-                errors.join("\n")
-            }
-        }
-        Err(e) => format!("cargo check could not be run: {e}"),
-    };
-    if std::fs::write(&lock_path, &saved_lock).is_ok() {
-        Err(format!(
-            "moviebox-tui {new_version} doesn't compile against Trela's current code (breaking change in a \"compatible\" 0.x release) — rolled back to {old_version}. Code changes are needed before updating further.\n\n{check_detail}"
-        ))
-    } else {
-        Err(format!(
-            "moviebox-tui {new_version} doesn't compile against Trela's current code, AND restoring the previous Cargo.lock failed too — run `git checkout src-tauri/Cargo.lock` to get back to {old_version}.\n\n{check_detail}"
-        ))
-    }
 }

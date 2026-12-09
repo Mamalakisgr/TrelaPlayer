@@ -20,6 +20,7 @@
 // over the video land on the host itself (host_proc), never in mpv, and
 // keyboard focus stays in the page — so all input handling is Trela's.
 
+use crate::models::PlaybackProgressEvent;
 use serde::Deserialize;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -236,7 +237,7 @@ const POSITION_INTERVAL: Duration = Duration::from_millis(250);
 
 pub struct Session {
     id: u64,
-    pub pipe: String,
+    pipe: String,
 }
 
 impl Session {
@@ -256,8 +257,10 @@ impl Session {
 
 /// Starts a new playback session, quitting whatever was playing before.
 /// `connect_timeout` is how long mpv may take to appear — ani-cli spends
-/// several seconds scraping before it launches mpv at all.
-pub fn begin(app: &AppHandle, connect_timeout: Duration) -> Session {
+/// several seconds scraping before it launches mpv at all. With a
+/// `watch_id` (its Continue Watching entry), how far playback got is
+/// reported as "playback-progress" when mpv exits.
+pub fn begin(app: &AppHandle, connect_timeout: Duration, watch_id: Option<String>) -> Session {
     let id: u64 = rand::random();
     let pipe = format!(r"\\.\pipe\trela-mpv-{id:016x}");
     let previous = {
@@ -270,7 +273,7 @@ pub fn begin(app: &AppHandle, connect_timeout: Duration) -> Session {
     if let Some(commands) = previous.and_then(|live| live.commands) {
         let _ = commands.send(QUIT.to_string());
     }
-    tauri::async_runtime::spawn(watch(app.clone(), id, pipe.clone(), connect_timeout));
+    tauri::async_runtime::spawn(watch(app.clone(), id, pipe.clone(), connect_timeout, watch_id));
     Session { id, pipe }
 }
 
@@ -305,7 +308,7 @@ fn is_current(id: u64) -> bool {
     STATE.lock().unwrap().session.as_ref().is_some_and(|live| live.id == id)
 }
 
-async fn watch(app: AppHandle, id: u64, pipe: String, connect_timeout: Duration) {
+async fn watch(app: AppHandle, id: u64, pipe: String, connect_timeout: Duration, watch_id: Option<String>) {
     use tokio::net::windows::named_pipe::ClientOptions;
 
     let deadline = Instant::now() + connect_timeout;
@@ -371,14 +374,22 @@ async fn watch(app: AppHandle, id: u64, pipe: String, connect_timeout: Duration)
     drop(commands);
 
     let mut paused = false;
+    // For "playback-progress": the last real values, unthrottled.
+    let (mut position, mut duration, mut reached_end) = (None, None, false);
     let mut last_position_emit = Instant::now() - POSITION_INTERVAL;
     let mut last_cache_emit = Instant::now() - POSITION_INTERVAL;
     let mut lines = BufReader::new(read_half).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
         match event["event"].as_str() {
+            Some("end-file") => reached_end |= event["reason"] == "eof",
             Some("property-change") => {
                 let name = event["name"].as_str().unwrap_or_default();
+                match (name, event["data"].as_f64()) {
+                    ("time-pos", Some(t)) => position = Some(t),
+                    ("duration", Some(d)) => duration = Some(d),
+                    _ => {}
+                }
                 let throttle = match name {
                     "time-pos" => Some(&mut last_position_emit),
                     "demuxer-cache-time" => Some(&mut last_cache_emit),
@@ -406,6 +417,12 @@ async fn watch(app: AppHandle, id: u64, pipe: String, connect_timeout: Duration)
     }
 
     // Pipe closed: mpv exited (end of file, q, Stop, or replaced).
+    if let Some(watch_id) = watch_id {
+        let _ = app.emit(
+            "playback-progress",
+            PlaybackProgressEvent { watch_id, position_seconds: position, duration_seconds: duration, finished: reached_end },
+        );
+    }
     if end(&app, id) {
         let _ = app.emit("player-closed", ());
     }

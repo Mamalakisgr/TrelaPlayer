@@ -1532,24 +1532,15 @@ function initDownloadEvents() {
   });
 }
 
-// mpv reports position/duration once (see mpv_progress.rs's track()) when
-// it closes — keyed by watch_id, the same id saveContinueWatching already
-// used for this entry, not by "whatever pendingPlay currently is" (mpv can
-// still be open, and later closed, well after the user has navigated
-// elsewhere in the app).
-// Two different shapes mean "watched it":
-//   - no saved position but mpv exited cleanly. mpv deletes its watch-later
-//     file on a clean EOF, so a fully-played file reports no position at all.
-//     An abrupt kill leaves no file either, which is exactly what the exit
-//     code is here to rule out.
-//   - a saved position inside the tail, i.e. quit during the credits.
-function isPlaybackFinished({ position_seconds: pos, duration_seconds: dur, exit_code: code }) {
-  if (dur == null) return false;
-  if (pos == null) return code === 0;
-  // The duration IPC query can occasionally get an implausible answer back
-  // from mpv — same "just don't trust it if it looks wrong" philosophy as the
-  // null checks above.
-  if (pos > dur) return false;
+// mpv reports position/duration once (see watch() in embed.rs) when it
+// closes — keyed by watch_id, the same id saveContinueWatching already used
+// for this entry, not by "whatever pendingPlay currently is" (mpv can still
+// be open, and later closed, well after the user has navigated elsewhere in
+// the app). "Watched it" is either playing to the end of the file, or
+// stopping inside the tail, i.e. during the credits.
+function isPlaybackFinished({ position_seconds: pos, duration_seconds: dur, finished }) {
+  if (finished) return true;
+  if (dur == null || pos == null || pos > dur) return false;
   return pos >= dur - resumeTailFor(dur);
 }
 
@@ -2885,8 +2876,6 @@ function initMovieboxTuiUpdate() {
   api.getMovieboxTuiVersion().then((v) => {
     document.getElementById('moviebox-tui-version').textContent = `v${v}`;
   }).catch(() => {});
-
-  wireActionButton('update-moviebox-tui-btn', 'update-moviebox-tui-status', 'Fetching latest version...', api.updateMovieboxTui);
 }
 
 function initTmdbKey() {
