@@ -139,7 +139,18 @@ fn run_ani_cli(session: &crate::embed::Session, query: &str, index: u32, episode
         std::thread::sleep(Duration::from_millis(150));
     }
 
+    // Keep reading (and discarding) ani-cli's output until it exits, rather
+    // than dropping the pipes here. ani-cli prints progress the whole time it
+    // resolves — 5.2+ checks several sources and takes ~20s before launching
+    // mpv — and once nothing reads its output, its next line kills it
+    // (broken pipe) before mpv ever starts.
     std::thread::spawn(move || {
+        if let Some(mut err) = stderr {
+            std::thread::spawn(move || std::io::copy(&mut err, &mut std::io::sink()));
+        }
+        if let Some(mut out) = stdout {
+            let _ = std::io::copy(&mut out, &mut std::io::sink());
+        }
         let _ = child.wait();
     });
     Ok(format!("Playing episode {}...", episode))
