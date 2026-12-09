@@ -45,22 +45,17 @@ pub struct TrackingSetup {
 impl TrackingSetup {
     /// `None` on any setup failure (e.g. can't create the temp dir) —
     /// playback still proceeds untracked rather than failing outright.
-    pub fn new() -> Option<Self> {
+    /// `pipe_name` is the embedded player session's IPC pipe (embed.rs) —
+    /// mpv takes only one --input-ipc-server, so this shares it.
+    pub fn new(pipe_name: &str) -> Option<Self> {
         let id: u64 = rand::random();
         let watch_later_dir = std::env::temp_dir().join("trela-watch-later").join(format!("{id:016x}"));
         std::fs::create_dir_all(&watch_later_dir).ok()?;
-        Some(Self {
-            pipe_name: format!(r"\\.\pipe\trela-mpv-{id:016x}"),
-            watch_later_dir,
-        })
+        Some(Self { pipe_name: pipe_name.to_string(), watch_later_dir })
     }
 
-    pub fn mpv_args(&self) -> [String; 3] {
-        [
-            "--save-position-on-quit".to_string(),
-            format!("--watch-later-dir={}", self.watch_later_dir.display()),
-            format!("--input-ipc-server={}", self.pipe_name),
-        ]
+    pub fn mpv_args(&self) -> [String; 2] {
+        ["--save-position-on-quit".to_string(), format!("--watch-later-dir={}", self.watch_later_dir.display())]
     }
 }
 

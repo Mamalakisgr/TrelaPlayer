@@ -1,4 +1,4 @@
-import { countdownBadgeHtml, escapeAttr, skeletonRow } from './dom.js';
+import { capitalize, countdownBadgeHtml, escapeAttr, skeletonRow } from './dom.js';
 
 const PAGE_SIZE = 5;
 
@@ -73,19 +73,22 @@ function posterCardHtml(item, subParts) {
   `;
 }
 
+// The "12 episodes · ★ 8.4" / "1994 · ★ 7.9" summary every anime/movie
+// surface shows (cards, hero, spotlight, details, sidebar recs).
+export function animeSubParts(item, episodesLabel = 'episodes') {
+  return [item.episodes ? `${item.episodes} ${episodesLabel}` : capitalize(item.status || ''), item.score ? `★ ${item.score}` : ''].filter(Boolean);
+}
+
+export function movieSubParts(item) {
+  return [item.year, item.rating ? `★ ${item.rating.toFixed(1)}` : ''].filter(Boolean);
+}
+
 export function seasonalCardHtml(item) {
-  const sub = [];
-  if (item.episodes) sub.push(`${item.episodes} eps`);
-  else if (item.status) sub.push(item.status);
-  if (item.score) sub.push(`★ ${item.score}`);
-  return posterCardHtml(item, sub);
+  return posterCardHtml(item, animeSubParts(item, 'eps'));
 }
 
 export function movieCardHtml(item) {
-  const sub = [];
-  if (item.year) sub.push(item.year);
-  if (item.rating) sub.push(`★ ${item.rating.toFixed(1)}`);
-  return posterCardHtml(item, sub);
+  return posterCardHtml(item, movieSubParts(item));
 }
 
 export function recentEpisodeCardHtml(item) {

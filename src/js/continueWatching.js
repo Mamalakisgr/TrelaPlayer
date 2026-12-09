@@ -7,7 +7,7 @@ export const getContinueWatching = store.getAll;
 // entry: { id, kind: 'anime'|'movie'|'series', title, episode, season, quality, year, image_url }
 // (season/quality only apply to some kinds; missing `kind` on old stored entries means 'anime';
 // entries saved before image_url existed just render without a poster)
-export const saveContinueWatching = (entry) => store.upsert(entry, 'updatedAt');
+export const saveContinueWatching = store.upsert;
 export const removeContinueWatching = store.remove;
 
 // Called when mpv reports how far playback actually got (see the
@@ -17,5 +17,5 @@ export const removeContinueWatching = store.remove;
 export function updateContinueWatchingProgress(id, positionSeconds, durationSeconds) {
   const existing = getContinueWatching().find((e) => e.id === id);
   if (!existing) return;
-  store.upsert({ ...existing, positionSeconds, durationSeconds }, 'updatedAt');
+  store.upsert({ ...existing, positionSeconds, durationSeconds });
 }

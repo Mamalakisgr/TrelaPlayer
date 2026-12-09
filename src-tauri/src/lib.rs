@@ -1,23 +1,32 @@
 mod anidb;
+mod embed;
 mod anilist;
 mod fourkhdhub;
+mod kitsu;
 mod models;
 mod movplayer;
 mod mpv_progress;
 mod player;
 mod procutil;
 mod tmdb;
+mod updater;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .setup(|app| {
+            // Playback still works without it, just not embedded — log, don't abort.
+            if let Err(e) = embed::init(app.handle()) {
+                eprintln!("embedded player unavailable: {e}");
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             anidb::resolve_anime,
             anilist::search_anime,
             anilist::get_seasonal_anime,
             anilist::get_seasonal_anime_by,
-            anilist::get_season_list,
             anilist::get_trending_anime,
             anilist::get_recent_episodes,
             anilist::get_anime_info,
@@ -42,12 +51,19 @@ pub fn run() {
             movplayer::get_stream_options,
             movplayer::play_stream,
             movplayer::get_movie_subject,
-            movplayer::get_subtitle_options,
             movplayer::start_download,
             movplayer::get_downloads_info,
             movplayer::clear_downloads,
             fourkhdhub::get_fourk_stream_options,
-            fourkhdhub::play_fourk_stream
+            fourkhdhub::play_fourk_stream,
+            embed::player_set_bounds,
+            embed::player_command,
+            embed::player_stop,
+            embed::player_set_cursor_hidden,
+            embed::player_set_fullscreen,
+            updater::get_app_version,
+            updater::check_for_update,
+            updater::install_update
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

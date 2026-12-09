@@ -6,6 +6,10 @@ export function debounce(fn, delayMs) {
   };
 }
 
+export function capitalize(s) {
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
 export function escapeAttr(s) {
   return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }

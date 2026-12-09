@@ -22,22 +22,14 @@ pub struct SeasonalAnime {
 
 #[derive(Serialize, Clone)]
 pub struct RecentEpisode {
-    pub id: u64,
     pub title: String,
     pub image_url: String,
     pub episode_title: String,
 }
 
 #[derive(Serialize, Clone)]
-pub struct SeasonYear {
-    pub year: u32,
-    pub seasons: Vec<String>,
-}
-
-#[derive(Serialize, Clone)]
 pub struct Episode {
     pub number: String,
-    pub title: String,
 }
 
 // The result of verifying an AniList title against ani-cli's own source
@@ -144,12 +136,6 @@ pub struct MovieSubject {
     // Empty when the title only has one dub — the frontend skips the
     // language picker entirely in that (common) case.
     pub languages: Vec<LanguageOption>,
-}
-
-#[derive(Serialize, Clone)]
-pub struct SubtitleOption {
-    pub url: String,
-    pub language: String,
 }
 
 #[derive(Serialize, Clone)]

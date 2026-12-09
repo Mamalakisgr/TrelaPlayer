@@ -1,24 +1,21 @@
-import { readJson } from './storage.js';
+import { listStore, readJson } from './storage.js';
 
 const COUNTS_KEY = 'trela_notif_counts'; // { [id]: lastKnownEpisodeCount }
-const LIST_KEY = 'trela_notifications'; // [{ id, itemId, kind, title, message, createdAt, read }]
-const MAX_NOTIFICATIONS = 30;
+// [{ id, itemId, kind, title, message, createdAt, read }]
+const list = listStore('trela_notifications', { max: 30 });
 
-export function getNotifications() {
-  const list = readJson(LIST_KEY, []);
-  return Array.isArray(list) ? list : [];
-}
+export const getNotifications = list.getAll;
 
 export function unreadCount() {
   return getNotifications().filter((n) => !n.read).length;
 }
 
 export function markAllRead() {
-  localStorage.setItem(LIST_KEY, JSON.stringify(getNotifications().map((n) => ({ ...n, read: true }))));
+  list.save(getNotifications().map((n) => ({ ...n, read: true })));
 }
 
 export function clearNotifications() {
-  localStorage.setItem(LIST_KEY, JSON.stringify([]));
+  list.save([]);
 }
 
 // items: [{ id, kind, title, count }] — count is the tracked item's current
@@ -58,6 +55,6 @@ export function recordEpisodeCounts(items) {
 
   if (changed) {
     localStorage.setItem(COUNTS_KEY, JSON.stringify(knownCounts));
-    localStorage.setItem(LIST_KEY, JSON.stringify(notifications.slice(0, MAX_NOTIFICATIONS)));
+    list.save(notifications);
   }
 }

@@ -1,6 +1,8 @@
-use crate::models::{RecentEpisode, SeasonalAnime, SeasonYear};
-use crate::procutil::{http_client, json_with_retry, random_below};
+use crate::kitsu;
+use crate::models::{RecentEpisode, SeasonalAnime};
+use crate::procutil::{http_client, json_with_retry, random_below, unix_now};
 use serde_json::json;
+use std::future::Future;
 
 // AniList is a free GraphQL API backed by its own anime database rather than
 // a proxy over MyAnimeList's site, so it doesn't inherit MAL's frequent
@@ -58,7 +60,7 @@ fn strip_tags(s: &str) -> String {
 // (year, month, day) -> days-since-epoch, Howard Hinnant's days_from_civil —
 // the inverse of current_year_month_utc's algorithm below, kept hand-rolled
 // for the same reason: one date conversion doesn't justify a date crate.
-fn epoch_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn epoch_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -83,18 +85,22 @@ fn parse_next_airing(item: &serde_json::Value) -> (Option<i64>, Option<u64>) {
     }
 }
 
+// Romaji first: Continue Watching / Wishlist are keyed by title.
+fn title_and_cover(media: &serde_json::Value) -> Option<(String, String)> {
+    let title = media["title"]["romaji"].as_str().or_else(|| media["title"]["english"].as_str())?.to_string();
+    let cover = media["coverImage"]["extraLarge"].as_str().or_else(|| media["coverImage"]["large"].as_str()).unwrap_or("");
+    Some((title, cover.to_string()))
+}
+
+// Iterates a JSON array without cloning it; anything else yields nothing.
+fn array(value: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    value.as_array().into_iter().flatten()
+}
+
 fn parse_media_item(item: &serde_json::Value) -> Option<SeasonalAnime> {
     let id = item["id"].as_u64()?;
-    let title = item["title"]["romaji"].as_str().or_else(|| item["title"]["english"].as_str())?.to_string();
-    let image_url = item["coverImage"]["extraLarge"]
-        .as_str()
-        .or_else(|| item["coverImage"]["large"].as_str())
-        .unwrap_or("")
-        .to_string();
-    let genres = item["genres"]
-        .as_array()
-        .map(|arr| arr.iter().filter_map(|g| g.as_str().map(str::to_string)).collect())
-        .unwrap_or_default();
+    let (title, image_url) = title_and_cover(item)?;
+    let genres = array(&item["genres"]).filter_map(|g| g.as_str().map(str::to_string)).collect();
     let (next_airing_at, next_episode) = parse_next_airing(item);
     Some(SeasonalAnime {
         id,
@@ -112,7 +118,16 @@ fn parse_media_item(item: &serde_json::Value) -> Option<SeasonalAnime> {
 }
 
 fn parse_media_list(data: &serde_json::Value) -> Vec<SeasonalAnime> {
-    data["data"]["Page"]["media"].as_array().cloned().unwrap_or_default().iter().filter_map(parse_media_item).collect()
+    array(&data["data"]["Page"]["media"]).filter_map(parse_media_item).collect()
+}
+
+// AniList first; Kitsu (see kitsu.rs) only once AniList itself has failed,
+// so a normal day never touches it. Both errors are kept if both are down.
+async fn with_kitsu_fallback<T>(primary: Result<T, String>, fallback: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    match primary {
+        Ok(value) => Ok(value),
+        Err(e) => fallback.await.map_err(|kitsu_err| format!("{e} (fallback Kitsu also failed: {kitsu_err})")),
+    }
 }
 
 async fn fetch_media_list(query: &str, variables: serde_json::Value) -> Result<Vec<SeasonalAnime>, String> {
@@ -120,31 +135,28 @@ async fn fetch_media_list(query: &str, variables: serde_json::Value) -> Result<V
     Ok(parse_media_list(&data))
 }
 
-fn season_query() -> String {
-    format!(
-        "query ($season: MediaSeason, $year: Int, $genre: [String]) {{
-            Page(page: 1, perPage: 24) {{
-                media(type: ANIME, season: $season, seasonYear: $year, genre_in: $genre, sort: POPULARITY_DESC) {{ {fields} }}
-            }}
-        }}",
-        fields = MEDIA_FIELDS
-    )
+// The first page of ANIME media: `params` declares the query's GraphQL
+// variables, `args` the media() filters/sort that use them.
+fn page_query(params: &str, per_page: u32, args: &str) -> String {
+    let params = if params.is_empty() { String::new() } else { format!("({params})") };
+    format!("query {params} {{ Page(page: 1, perPage: {per_page}) {{ media(type: ANIME, {args}) {{ {MEDIA_FIELDS} }} }} }}")
 }
 
 #[tauri::command]
 pub async fn get_seasonal_anime(genre: Option<String>) -> Result<Vec<SeasonalAnime>, String> {
     let (year, month) = current_year_month_utc();
-    let season = SEASONS[((month - 1) / 3) as usize];
-    fetch_media_list(&season_query(), json!({ "season": season, "year": year, "genre": genre.map(|g| vec![g]) })).await
+    get_seasonal_anime_by(year as u32, SEASONS[((month - 1) / 3) as usize], genre).await
 }
 
 #[tauri::command]
 pub async fn get_seasonal_anime_by(year: u32, season: &str, genre: Option<String>) -> Result<Vec<SeasonalAnime>, String> {
-    fetch_media_list(
-        &season_query(),
-        json!({ "season": season.to_uppercase(), "year": year, "genre": genre.map(|g| vec![g]) }),
-    )
-    .await
+    let query = page_query(
+        "$season: MediaSeason, $year: Int, $genre: [String]",
+        24,
+        "season: $season, seasonYear: $year, genre_in: $genre, sort: POPULARITY_DESC",
+    );
+    let primary = fetch_media_list(&query, json!({ "season": season.to_uppercase(), "year": year, "genre": genre.clone().map(|g| vec![g]) })).await;
+    with_kitsu_fallback(primary, kitsu::seasonal(year as i32, season, genre.as_deref())).await
 }
 
 // AniList has no dedicated "random anime" endpoint, so this fakes one: ask
@@ -155,6 +167,11 @@ pub async fn get_seasonal_anime_by(year: u32, season: &str, genre: Option<String
 // from AniList's whole popularity-ranked catalog, not just the current season.
 #[tauri::command]
 pub async fn get_random_anime(genre: Option<String>) -> Result<Option<SeasonalAnime>, String> {
+    let primary = random_anilist_anime(genre.clone()).await;
+    with_kitsu_fallback(primary, kitsu::random(genre.as_deref())).await
+}
+
+async fn random_anilist_anime(genre: Option<String>) -> Result<Option<SeasonalAnime>, String> {
     const POOL_CAP: u64 = 500;
     let genre_list = genre.map(|g| vec![g]);
     let query = format!(
@@ -182,33 +199,11 @@ pub async fn get_random_anime(genre: Option<String>) -> Result<Option<SeasonalAn
     Ok(parse_media_list(&data).into_iter().next())
 }
 
-// Static list of year/season combinations for the Browse season picker. AniList
-// (unlike Jikan's /seasons) has no endpoint enumerating "seasons with data" —
-// but main.js only ever shows the 7 most recent past seasons anyway, so a
-// generated window covering the last few years is all the picker needs.
-#[tauri::command]
-pub fn get_season_list() -> Result<Vec<SeasonYear>, String> {
-    let (current_year, _) = current_year_month_utc();
-    Ok((current_year - 3..=current_year)
-        .rev()
-        .map(|year| SeasonYear {
-            year: year as u32,
-            seasons: vec!["winter".into(), "spring".into(), "summer".into(), "fall".into()],
-        })
-        .collect())
-}
-
 #[tauri::command]
 pub async fn get_anime_info(title: &str) -> Result<Option<SeasonalAnime>, String> {
-    let query = format!(
-        "query ($search: String) {{
-            Page(page: 1, perPage: 1) {{
-                media(type: ANIME, search: $search) {{ {fields} }}
-            }}
-        }}",
-        fields = MEDIA_FIELDS
-    );
-    Ok(fetch_media_list(&query, json!({ "search": title })).await?.into_iter().next())
+    let query = page_query("$search: String", 1, "search: $search");
+    let primary = fetch_media_list(&query, json!({ "search": title })).await.map(|list| list.into_iter().next());
+    with_kitsu_fallback(primary, async { Ok(kitsu::search(title, 1).await?.into_iter().next()) }).await
 }
 
 // "Because you watched X" — AniList's own recommendation graph (user-submitted
@@ -227,13 +222,7 @@ pub async fn get_anime_recommendations(id: u64) -> Result<Vec<SeasonalAnime>, St
         fields = MEDIA_FIELDS
     );
     let data = anilist_query(&query, json!({ "id": id })).await?;
-    Ok(data["data"]["Media"]["recommendations"]["nodes"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|n| parse_media_item(&n["mediaRecommendation"]))
-        .collect())
+    Ok(array(&data["data"]["Media"]["recommendations"]["nodes"]).filter_map(|n| parse_media_item(&n["mediaRecommendation"])).collect())
 }
 
 // AniList-only search for the command palette — this is metadata (title,
@@ -242,28 +231,14 @@ pub async fn get_anime_recommendations(id: u64) -> Result<Vec<SeasonalAnime>, St
 // doesn't try to independently replicate or verify that anymore.
 #[tauri::command]
 pub async fn search_anime(query: &str) -> Result<Vec<SeasonalAnime>, String> {
-    let query_gql = format!(
-        "query ($search: String) {{
-            Page(page: 1, perPage: 8) {{
-                media(type: ANIME, search: $search) {{ {fields} }}
-            }}
-        }}",
-        fields = MEDIA_FIELDS
-    );
-    fetch_media_list(&query_gql, json!({ "search": query })).await
+    let primary = fetch_media_list(&page_query("$search: String", 8, "search: $search"), json!({ "search": query })).await;
+    with_kitsu_fallback(primary, kitsu::search(query, 8)).await
 }
 
 #[tauri::command]
 pub async fn get_trending_anime() -> Result<Vec<SeasonalAnime>, String> {
-    let query = format!(
-        "query {{
-            Page(page: 1, perPage: 10) {{
-                media(type: ANIME, sort: TRENDING_DESC) {{ {fields} }}
-            }}
-        }}",
-        fields = MEDIA_FIELDS
-    );
-    fetch_media_list(&query, json!({})).await
+    let primary = fetch_media_list(&page_query("", 10, "sort: TRENDING_DESC"), json!({})).await;
+    with_kitsu_fallback(primary, kitsu::trending()).await
 }
 
 #[tauri::command]
@@ -274,7 +249,6 @@ pub async fn get_recent_episodes() -> Result<Vec<RecentEpisode>, String> {
                 airingSchedules(airingAt_lesser: $now, sort: TIME_DESC) {
                     episode
                     media {
-                        id
                         title { romaji english }
                         coverImage { extraLarge large }
                     }
@@ -282,33 +256,14 @@ pub async fn get_recent_episodes() -> Result<Vec<RecentEpisode>, String> {
             }
         }
     ";
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let data = anilist_query(query, json!({ "now": now })).await?;
+    let data = anilist_query(query, json!({ "now": unix_now() })).await?;
 
-    Ok(data["data"]["Page"]["airingSchedules"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
+    Ok(array(&data["data"]["Page"]["airingSchedules"])
         .filter_map(|item| {
-            let media = &item["media"];
-            let id = media["id"].as_u64()?;
-            let title = media["title"]["romaji"]
-                .as_str()
-                .or_else(|| media["title"]["english"].as_str())?
-                .to_string();
-            let image_url = media["coverImage"]["extraLarge"]
-                .as_str()
-                .or_else(|| media["coverImage"]["large"].as_str())
-                .unwrap_or("")
-                .to_string();
+            let (title, image_url) = title_and_cover(&item["media"])?;
             let episode_title = format!("Episode {}", item["episode"].as_u64().unwrap_or(0));
-            Some(RecentEpisode { id, title, image_url, episode_title })
+            Some(RecentEpisode { title, image_url, episode_title })
         })
-        .take(24)
         .collect())
 }
 
@@ -316,14 +271,11 @@ pub async fn get_recent_episodes() -> Result<Vec<RecentEpisode>, String> {
 // filters (get_seasonal_anime etc.) already accept any of these by name.
 #[tauri::command]
 pub async fn get_anime_genres() -> Result<Vec<String>, String> {
-    let data = anilist_query("query { GenreCollection }", json!({})).await?;
-    Ok(data["data"]["GenreCollection"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|g| g.as_str().map(str::to_string))
-        .collect())
+    let data = match anilist_query("query { GenreCollection }", json!({})).await {
+        Ok(data) => data,
+        Err(_) => return Ok(kitsu::genres()),
+    };
+    Ok(array(&data["data"]["GenreCollection"]).filter_map(|g| g.as_str().map(str::to_string)).collect())
 }
 
 // ---------- Per-episode stills for the Watching strip ----------
@@ -401,11 +353,7 @@ const SEASONS: [&str; 4] = ["WINTER", "SPRING", "SUMMER", "FALL"];
 // (http://howardhinnant.github.io/date_algorithms.html), used only to pick
 // the current anime season without pulling in a date/time crate.
 fn current_year_month_utc() -> (i32, u32) {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let days = (secs / 86400) as i64;
+    let days = unix_now() / 86400;
     let z = days + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
     let doe = (z - era * 146097) as u64;

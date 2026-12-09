@@ -1,9 +1,8 @@
 import { api, onEvent } from './api.js';
-import { countdownLineHtml, debounce, renderError, escapeAttr, skeletonGrid, skeletonSpotlight, startCountdownTicker } from './dom.js';
-import { createSlideshow, seasonalCardHtml, recentEpisodeCardHtml, movieCardHtml } from './slideshow.js';
+import { capitalize, countdownLineHtml, debounce, renderError, escapeAttr, skeletonGrid, skeletonSpotlight, startCountdownTicker } from './dom.js';
+import { animeSubParts, createSlideshow, movieSubParts, seasonalCardHtml, recentEpisodeCardHtml, movieCardHtml } from './slideshow.js';
 import { getContinueWatching, saveContinueWatching, removeContinueWatching, updateContinueWatchingProgress } from './continueWatching.js';
-import { getWishlist, addToWishlist, removeFromWishlist, isInWishlist } from './wishlist.js';
-import { addToWatched, removeFromWatched, isWatched } from './watched.js';
+import { watched, wishlist } from './storage.js';
 import { getNotifications, unreadCount, markAllRead, clearNotifications, recordEpisodeCounts } from './notifications.js';
 import { getTmdbKey, setTmdbKey } from './tmdbKey.js';
 
@@ -16,9 +15,32 @@ const SEASONS = ['winter', 'spring', 'summer', 'fall'];
 // handler (initSlideNav) can drive all of them.
 const slideshows = {};
 
+// The Movies and Series pages share one layout, and every element id on them
+// is `${prefix}-...` (movie-search-results, series-genre-filter, ...).
+// mediaType is TMDB's name for the catalog; prefix also doubles as the
+// Continue Watching/Wishlist `kind` and id prefix.
+const MEDIA_TABS = {
+  movie: { prefix: 'movie', mediaType: 'movie', onSelect: (item) => selectMovie(item) },
+  tv: { prefix: 'series', mediaType: 'tv', onSelect: (item) => selectSeries(item) },
+};
+
+// A static grid of poster cards (createSlideshow is the paged version).
+function renderPosterGrid(el, items, cardHtml, onSelect) {
+  el.innerHTML = items.map((item, i) => `<div class="poster-card" data-index="${i}" tabindex="0" role="button">${cardHtml(item)}</div>`).join('');
+  el.querySelectorAll('.poster-card').forEach((card) => {
+    card.addEventListener('click', () => onSelect(items[Number(card.dataset.index)]));
+  });
+}
+
 // ---------- View switching ----------
 
 function showView(view) {
+  // The video only lives on the Watching page — leaving it stops playback
+  // (mpv saves the position on quit, so Continue Watching still resumes).
+  if (view !== 'watching') {
+    api.playerStop().catch(() => {});
+    autoplayPending = false;
+  }
   document.querySelectorAll('.view').forEach((v) => v.classList.add('hidden'));
   const el = document.querySelector(`#view-${view}`);
   if (el) el.classList.remove('hidden');
@@ -37,8 +59,8 @@ function switchView(view) {
   showView(view);
 
   if (view === 'browse') loadBrowse();
-  if (view === 'movies') loadMoviesTab();
-  if (view === 'series') loadSeriesTab();
+  if (view === 'movies') loadMediaTab(MEDIA_TABS.movie);
+  if (view === 'series') loadMediaTab(MEDIA_TABS.tv);
 }
 
 // ---------- Home: hero, continue watching, airing this season ----------
@@ -84,12 +106,11 @@ function resumeContinueWatching(entry) {
   // for this entry rather than just showing it. anime/series get this
   // threaded through as backOverride so it survives every subsequent
   // Next/Prev Episode click too (each one re-runs select*ToWatch, which used
-  // to silently reset Back to Details/Series Details); movies have no episode
-  // nav to repeat the reset, so the one-time override below still covers them.
+  // to silently reset Back to Details/Series Details).
   const openDetails = () => openEntryDetails({ ...entry, kind });
   const backOverride = { target: openDetails, label: entry.title };
   if (kind === 'movie') {
-    selectMovieToWatch({ title: entry.title, year: entry.year, image_url: entry.image_url }, resumePositionFor(entry));
+    selectMovieToWatch({ title: entry.title, year: entry.year, image_url: entry.image_url }, resumePositionFor(entry), backOverride);
   } else if (kind === 'series') {
     selectSeriesEpisodeToWatch(
       { title: entry.title, year: entry.year, tmdb_id: entry.tmdb_id, image_url: entry.image_url },
@@ -102,12 +123,6 @@ function resumeContinueWatching(entry) {
   } else {
     selectEpisode({ title: entry.title, status: entry.status, image_url: entry.image_url }, entry.episode, entry.quality, undefined, backOverride);
   }
-  // Safe to call after the (possibly async) select*ToWatch call above: each
-  // one calls enterWatching — which sets the back target — synchronously
-  // before its first await, so this always runs after and wins. Redundant
-  // for anime/series now that backOverride covers them, but still the only
-  // thing doing it for movies.
-  setWatchingBackTarget(openDetails, entry.title);
 }
 
 function continueWatchingSubtitle(entry) {
@@ -120,23 +135,31 @@ function continueWatchingSubtitle(entry) {
 // Renders a hero-meta line as dot-separated pieces (".hero-meta .dot-sep" in
 // styles.css) instead of one "a · b · c" text node, so each piece is its own
 // flex item and the separator can be styled/spaced independently of the text.
-function renderMetaParts(elId, parts) {
-  document.getElementById(elId).innerHTML = parts
+function metaPartsHtml(parts) {
+  return parts
     .filter(Boolean)
     .map((p) => `<span>${escapeAttr(p)}</span>`)
     .join('<span class="dot-sep"></span>');
+}
+
+function renderMetaParts(elId, parts) {
+  document.getElementById(elId).innerHTML = metaPartsHtml(parts);
+}
+
+function renderHeroBasics(tagLabel, item, metaParts) {
+  document.getElementById('hero-backdrop').style.backgroundImage = item.image_url ? `url("${item.image_url}")` : '';
+  document.getElementById('hero-tag-label').textContent = tagLabel;
+  document.getElementById('hero-title').textContent = item.title;
+  renderMetaParts('hero-meta', metaParts);
 }
 
 // The hero shows whatever's most relevant: the user's most recent
 // continue-watching entry if there is one (with a real Resume CTA), else the
 // #1 trending anime (with a Details CTA) — never a mismatched combination of
 // the two.
-async function renderHeroResume(entry) {
+function renderHeroResume(entry) {
   const kind = entry.kind || 'anime';
-  document.getElementById('hero-backdrop').style.backgroundImage = entry.image_url ? `url("${entry.image_url}")` : '';
-  document.getElementById('hero-tag-label').textContent = 'Continue where you left off';
-  document.getElementById('hero-title').textContent = entry.title;
-  renderMetaParts('hero-meta', [continueWatchingSubtitle(entry)]);
+  renderHeroBasics('Continue where you left off', entry, [continueWatchingSubtitle(entry)]);
   document.getElementById('hero-desc').textContent = '';
   const resumeBtn = document.getElementById('hero-resume-btn');
   resumeBtn.classList.remove('hidden');
@@ -157,15 +180,7 @@ async function renderHeroResume(entry) {
 }
 
 function renderHeroTrending(anime) {
-  document.getElementById('hero-backdrop').style.backgroundImage = anime.image_url ? `url("${anime.image_url}")` : '';
-  document.getElementById('hero-tag-label').textContent = 'Trending now';
-  document.getElementById('hero-title').textContent = anime.title;
-  const metaParts = [
-    anime.episodes ? `${anime.episodes} episodes` : capitalize(anime.status || ''),
-    anime.score ? `★ ${anime.score}` : '',
-    (anime.genres || []).slice(0, 3).join(', '),
-  ].filter(Boolean);
-  renderMetaParts('hero-meta', metaParts);
+  renderHeroBasics('Trending now', anime, [...animeSubParts(anime), (anime.genres || []).slice(0, 3).join(', ')]);
   document.getElementById('hero-desc').textContent = anime.synopsis || '';
   document.getElementById('hero-resume-btn').classList.add('hidden');
   const detailsBtn = document.getElementById('hero-details-btn');
@@ -265,55 +280,41 @@ function renderContinueWatching() {
 function renderMyList() {
   const section = document.getElementById('wishlist-section');
   const grid = document.getElementById('wishlist-grid');
-  const entries = getWishlist();
+  const entries = wishlist.getAll();
 
   if (!entries.length) {
     section.classList.add('hidden');
     return;
   }
   section.classList.remove('hidden');
-  grid.innerHTML = entries.map((e, i) => `<div class="poster-card" data-index="${i}" tabindex="0" role="button">${e.kind === 'anime' ? seasonalCardHtml(e) : movieCardHtml(e)}</div>`).join('');
-  grid.querySelectorAll('.poster-card').forEach((card) => {
-    card.addEventListener('click', () => {
-      const entry = entries[Number(card.dataset.index)];
-      detailsOrigin = 'home';
-      if (entry.kind === 'movie') selectMovie(entry);
-      else if (entry.kind === 'series') selectSeries(entry);
-      else selectAnime(entry);
-    });
-  });
+  renderPosterGrid(grid, entries, (e) => (e.kind === 'anime' ? seasonalCardHtml(e) : movieCardHtml(e)), openEntryDetails);
 }
 
-// Shared by the anime/movie/series wishlist buttons — toggles membership and
-// keeps the Home "My List" section (if currently visible) in sync.
+// A Details-page button toggling `entry`'s membership in a list store.
+function wireToggleButton(btnId, store, entry, onLabel, offLabel, afterChange) {
+  const btn = document.getElementById(btnId);
+  const sync = () => {
+    btn.textContent = store.has(entry.id) ? onLabel : offLabel;
+  };
+  sync();
+  btn.onclick = () => {
+    if (store.has(entry.id)) store.remove(entry.id);
+    else store.upsert(entry);
+    sync();
+    afterChange?.();
+  };
+}
+
+// Keeps the Home "My List" section (if currently visible) in sync.
 function wireWishlistButton(btnId, entry) {
-  const btn = document.getElementById(btnId);
-  const sync = () => {
-    btn.textContent = isInWishlist(entry.id) ? '✓ In Wishlist' : '+ Wishlist';
-  };
-  sync();
-  btn.onclick = () => {
-    if (isInWishlist(entry.id)) removeFromWishlist(entry.id);
-    else addToWishlist(entry);
-    sync();
-    renderMyList();
-  };
+  wireToggleButton(btnId, wishlist, entry, '✓ In Wishlist', '+ Wishlist', renderMyList);
 }
 
-// Same toggle pattern as wireWishlistButton, but for a plain "I've seen
-// this" flag — no list/page of its own for v1, just visible on the title's
-// own Details page so revisiting it shows whether you've already watched it.
+// A plain "I've seen this" flag — no list/page of its own for v1, just
+// visible on the title's own Details page so revisiting it shows whether
+// you've already watched it.
 function wireWatchedButton(btnId, entry) {
-  const btn = document.getElementById(btnId);
-  const sync = () => {
-    btn.textContent = isWatched(entry.id) ? '✓ Watched' : 'Mark as Watched';
-  };
-  sync();
-  btn.onclick = () => {
-    if (isWatched(entry.id)) removeFromWatched(entry.id);
-    else addToWatched(entry);
-    sync();
-  };
+  wireToggleButton(btnId, watched, entry, '✓ Watched', 'Mark as Watched');
 }
 
 // ---------- Notifications: new-episode check for tracked anime/series ----------
@@ -329,7 +330,7 @@ function renderNotifBadge() {
 // tmdb_id, season/episode) for jumping to Details lives on whichever
 // Continue Watching / Wishlist entry the notification came from.
 function findTrackedEntry(id) {
-  return [...getContinueWatching(), ...getWishlist()].find((e) => e.id === id);
+  return [...getContinueWatching(), ...wishlist.getAll()].find((e) => e.id === id);
 }
 
 function renderNotifList() {
@@ -395,7 +396,7 @@ function initNotifications() {
 // most desktop apps without a background service.
 async function checkNotifications() {
   const tracked = new Map();
-  for (const e of [...getContinueWatching(), ...getWishlist()]) {
+  for (const e of [...getContinueWatching(), ...wishlist.getAll()]) {
     if (e.kind === 'anime' || e.kind === 'series') tracked.set(e.id, e);
   }
   // Movies only make sense from Wishlist (an in-progress/finished continue-
@@ -403,7 +404,7 @@ async function checkNotifications() {
   // way episode counts do — a release date doesn't move, only whether
   // "today" has passed it does, so this is pure date math against whatever
   // was already stored when it was wishlisted.
-  const trackedMovies = getWishlist().filter((e) => e.kind === 'movie');
+  const trackedMovies = wishlist.getAll().filter((e) => e.kind === 'movie');
   if (!tracked.size && !trackedMovies.length) return;
 
   const episodeItems = await Promise.all(
@@ -442,12 +443,9 @@ async function loadHomeSeasonal() {
   const el = document.getElementById('home-seasonal-grid');
   try {
     const items = (await api.getSeasonalAnime()).slice(0, 12);
-    el.innerHTML = items.map((item, i) => `<div class="poster-card" data-index="${i}" tabindex="0" role="button">${seasonalCardHtml(item)}</div>`).join('');
-    el.querySelectorAll('.poster-card').forEach((card) => {
-      card.addEventListener('click', () => {
-        detailsOrigin = 'home';
-        selectAnime(items[Number(card.dataset.index)]);
-      });
+    renderPosterGrid(el, items, seasonalCardHtml, (item) => {
+      detailsOrigin = 'home';
+      selectAnime(item);
     });
   } catch (e) {
     homeSeasonalLoaded = false;
@@ -457,48 +455,23 @@ async function loadHomeSeasonal() {
 
 // ---------- Browse: season picker, slideshows, trending ----------
 
-function capitalize(s) {
-  return s.charAt(0).toUpperCase() + s.slice(1);
+// The `count` seasons before the current one, most recent first. AniList has
+// no endpoint enumerating "seasons with data", and every past season has some.
+function pastSeasons(count, date = new Date()) {
+  const current = date.getFullYear() * 4 + Math.floor(date.getMonth() / 3);
+  return Array.from({ length: count }, (_, i) => {
+    const key = current - 1 - i;
+    return { year: Math.floor(key / 4), season: SEASONS[key % 4] };
+  });
 }
 
-function currentSeasonInfo(date = new Date()) {
-  return { year: date.getFullYear(), season: SEASONS[Math.floor(date.getMonth() / 3)] };
-}
-
-function seasonKey(year, season) {
-  return year * 4 + SEASONS.indexOf(season);
-}
-
-// Flattens get_season_list's year-descending, seasons-ascending list into a
-// most-recent-first sequence, dropping the current season and anything
-// not-yet-aired so only real past seasons remain.
-function flattenPastSeasons(seasonYears, current, count) {
-  const currentKey = seasonKey(current.year, current.season);
-  const flat = [];
-  for (const y of seasonYears) {
-    for (let i = SEASONS.length - 1; i >= 0; i--) {
-      const season = SEASONS[i];
-      if (y.seasons.includes(season) && seasonKey(y.year, season) < currentKey) {
-        flat.push({ year: y.year, season });
-      }
-    }
-  }
-  return flat.slice(0, count);
-}
-
-async function renderSeasonButtons() {
+function renderSeasonButtons() {
   const el = document.getElementById('season-buttons');
-  el.innerHTML = '<button class="season-btn active" data-current="1">Current Season</button>';
-
-  try {
-    const seasonYears = await api.getSeasonList();
-    const pastSeasons = flattenPastSeasons(seasonYears, currentSeasonInfo(), 7);
-    el.innerHTML += pastSeasons
+  el.innerHTML =
+    '<button class="season-btn active" data-current="1">Current Season</button>' +
+    pastSeasons(7)
       .map((s) => `<button class="season-btn" data-year="${s.year}" data-season="${s.season}">${capitalize(s.season)} ${s.year}</button>`)
       .join('');
-  } catch (e) {
-    console.error('get_season_list error', e);
-  }
 
   el.querySelectorAll('.season-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -600,7 +573,7 @@ function renderSpotlightCard(containerEl, item, subParts, { onDetails, onShuffle
     <div class="hero-content">
       <span class="tag">Random pick</span>
       <h2>${item.title}</h2>
-      <p class="hero-meta">${metaParts.map((p) => `<span>${escapeAttr(p)}</span>`).join('<span class="dot-sep"></span>')}</p>
+      <p class="hero-meta">${metaPartsHtml(metaParts)}</p>
       <p class="hero-desc">${item.synopsis || item.overview || ''}</p>
       <div class="hero-cta">
         <button type="button" class="btn btn-primary" data-action="details">Details</button>
@@ -623,8 +596,7 @@ async function loadAnimeSpotlight() {
       el.innerHTML = '<p class="muted-center">No data</p>';
       return;
     }
-    const sub = [item.episodes ? `${item.episodes} episodes` : capitalize(item.status || ''), item.score ? `★ ${item.score}` : ''].filter(Boolean);
-    renderSpotlightCard(el, item, sub, {
+    renderSpotlightCard(el, item, animeSubParts(item), {
       onDetails: () => {
         detailsOrigin = 'browse';
         selectAnime(item);
@@ -636,21 +608,21 @@ async function loadAnimeSpotlight() {
   }
 }
 
-async function loadMediaSpotlight(mediaType, containerId, onSelect) {
-  const el = document.getElementById(containerId);
+async function loadMediaSpotlight(tab) {
+  const el = document.getElementById(`${tab.prefix}-spotlight-card`);
   el.innerHTML = skeletonSpotlight();
   try {
-    const item = await api.getRandomMedia(mediaType, undefined, getTmdbKey());
+    const item = await api.getRandomMedia(tab.mediaType, undefined, getTmdbKey());
     if (!item) {
       el.innerHTML = '<p class="muted-center">No data</p>';
       return;
     }
     renderSpotlightCard(el, item, movieSubParts(item), {
-      onDetails: () => onSelect(item),
-      onShuffle: () => loadMediaSpotlight(mediaType, containerId, onSelect),
+      onDetails: () => tab.onSelect(item),
+      onShuffle: () => loadMediaSpotlight(tab),
     });
   } catch (e) {
-    renderError(el, `Error loading spotlight: ${e}`, () => loadMediaSpotlight(mediaType, containerId, onSelect));
+    renderError(el, `Error loading spotlight: ${e}`, () => loadMediaSpotlight(tab));
   }
 }
 
@@ -659,15 +631,11 @@ async function loadRecentScroll() {
   scrollEl.innerHTML = skeletonGrid(5);
   try {
     const items = await api.getRecentEpisodes();
-    scrollEl.innerHTML =
-      items.map((item, i) => `<div class="poster-card" data-index="${i}" tabindex="0" role="button">${recentEpisodeCardHtml(item)}</div>`).join('') ||
-      '<p class="muted-center">No recent episodes</p>';
-    scrollEl.querySelectorAll('.poster-card').forEach((card) => {
-      card.addEventListener('click', () => {
-        detailsOrigin = 'browse';
-        selectAnime({ title: items[Number(card.dataset.index)].title });
-      });
+    renderPosterGrid(scrollEl, items, recentEpisodeCardHtml, (item) => {
+      detailsOrigin = 'browse';
+      selectAnime({ title: item.title });
     });
+    if (!items.length) scrollEl.innerHTML = '<p class="muted-center">No recent episodes</p>';
   } catch (e) {
     renderError(scrollEl, `Error loading recent episodes: ${e}`, loadRecentScroll);
   }
@@ -787,8 +755,7 @@ async function selectAnime(anime) {
   const container = document.getElementById('anime-details-container');
   const hasMetadata = anime.genres !== undefined;
   if (hasMetadata) {
-    const sub = [anime.episodes ? `${anime.episodes} episodes` : capitalize(anime.status || ''), anime.score ? `★ ${anime.score}` : ''].filter(Boolean);
-    container.innerHTML = mediaDetailsHtml(anime, sub, anime.synopsis);
+    container.innerHTML = mediaDetailsHtml(anime, animeSubParts(anime), anime.synopsis);
   } else {
     container.innerHTML = `<h3>${anime.title}</h3>`;
   }
@@ -816,8 +783,7 @@ async function selectAnime(anime) {
       animeInfoCache.set(anime.title, info || null);
     }
     if (info) {
-      const sub = [info.episodes ? `${info.episodes} episodes` : capitalize(info.status || ''), info.score ? `★ ${info.score}` : ''].filter(Boolean);
-      container.innerHTML = mediaDetailsHtml({ ...info, title: anime.title }, sub, info.synopsis);
+      container.innerHTML = mediaDetailsHtml({ ...info, title: anime.title }, animeSubParts(info), info.synopsis);
       setDetailsBackdrop('details-backdrop', info.image_url);
       // Only `status` is copied onto the shared `anime` object (used later by
       // startPlayback to pick the resolve_anime disambiguation strategy) —
@@ -837,45 +803,33 @@ async function selectAnime(anime) {
 // "Because you watched X" — detailsOrigin is deliberately left untouched so
 // clicking through to another title's Details still returns to wherever the
 // *original* title was opened from, not back to this in-between page.
-async function loadAnimeRecommendations(id) {
-  const key = 'animeRecs';
-  if (!slideshows[key]) {
-    slideshows[key] = createSlideshow(document.getElementById('anime-recs-track'), { onSelect: selectAnime });
+// fetchItems is falsy when there's nothing to look recommendations up by —
+// an empty row, not an error.
+async function loadRecommendations(key, trackId, onSelect, cardHtml, fetchItems) {
+  slideshows[key] ||= createSlideshow(document.getElementById(trackId), { onSelect });
+  if (!fetchItems) {
+    slideshows[key].setItems([], cardHtml);
+    return;
   }
   slideshows[key].loading();
   try {
-    const items = await api.getAnimeRecommendations(id);
-    slideshows[key].setItems(items, seasonalCardHtml);
-  } catch (e) {
-    renderError(document.getElementById('anime-recs-track'), `Error loading recommendations: ${e}`, () => loadAnimeRecommendations(id));
-  }
-}
-
-async function loadMediaRecommendations(mediaType, tmdbId, trackId, slideshowKey, onSelect) {
-  if (!slideshows[slideshowKey]) {
-    slideshows[slideshowKey] = createSlideshow(document.getElementById(trackId), { onSelect });
-  }
-  // Movies saved to Continue Watching before tmdb_id was stored there have
-  // nothing to look recommendations up by — an empty row, not an error.
-  if (!tmdbId) {
-    slideshows[slideshowKey].setItems([], movieCardHtml);
-    return;
-  }
-  slideshows[slideshowKey].loading();
-  try {
-    const items = await api.getRecommendations(mediaType, tmdbId, getTmdbKey());
-    slideshows[slideshowKey].setItems(items, movieCardHtml);
+    slideshows[key].setItems(await fetchItems(), cardHtml);
   } catch (e) {
     renderError(document.getElementById(trackId), `Error loading recommendations: ${e}`, () =>
-      loadMediaRecommendations(mediaType, tmdbId, trackId, slideshowKey, onSelect)
+      loadRecommendations(key, trackId, onSelect, cardHtml, fetchItems)
     );
   }
 }
 
+// id 0: the title came from the Kitsu fallback (see kitsu.rs), which has no
+// AniList id to ask the recommendation graph about.
+function loadAnimeRecommendations(id) {
+  loadRecommendations('animeRecs', 'anime-recs-track', selectAnime, seasonalCardHtml, id && (() => api.getAnimeRecommendations(id)));
+}
+
 // ---------- Movies & Series ----------
 
-let moviesLoaded = false;
-let seriesLoaded = false;
+const loadedMediaTabs = new Set();
 
 // Search and genre/year discovery share one results grid per page (whichever
 // the user touched most recently wins) and both page through the *real*
@@ -891,14 +845,10 @@ function renderMediaGrid(resultsId) {
     el.innerHTML = '<p class="muted-center">No results found</p>';
     return;
   }
-  const cards = state.items.map((item, i) => `<div class="poster-card" data-index="${i}" tabindex="0" role="button">${movieCardHtml(item)}</div>`).join('');
-  const loadMore = state.hasMore ? '<button type="button" class="btn btn-secondary load-more-btn">Load more</button>' : '';
-  el.innerHTML = cards + loadMore;
-  el.querySelectorAll('.poster-card').forEach((card) => {
-    card.addEventListener('click', () => state.onSelect(state.items[Number(card.dataset.index)]));
-  });
-  const btn = el.querySelector('.load-more-btn');
-  if (btn) btn.addEventListener('click', () => loadMoreResults(resultsId));
+  renderPosterGrid(el, state.items, movieCardHtml, state.onSelect);
+  if (!state.hasMore) return;
+  el.insertAdjacentHTML('beforeend', '<button type="button" class="btn btn-secondary load-more-btn">Load more</button>');
+  el.querySelector('.load-more-btn').addEventListener('click', () => loadMoreResults(resultsId));
 }
 
 async function fetchAndRenderPage(resultsId, page) {
@@ -933,37 +883,37 @@ async function loadMoreResults(resultsId) {
 // of that visible alongside the filtered grid is what made "See all X"
 // feel cluttered rather than a clean, focused result. Hidden while a filter
 // is active, restored once it's cleared back to "All genres"/empty search.
-function setBrowseExtrasVisible(resultsId, visible) {
-  const prefix = resultsId.replace('-search-results', '');
+function setBrowseExtrasVisible(tab, visible) {
   ['spotlight-card', 'trending-section', 'genre-rows'].forEach((suffix) => {
-    document.getElementById(`${prefix}-${suffix}`)?.classList.toggle('hidden', !visible);
+    document.getElementById(`${tab.prefix}-${suffix}`)?.classList.toggle('hidden', !visible);
   });
 }
 
-async function searchMedia(mediaType, inputId, resultsId, onSelect) {
-  const query = document.getElementById(inputId).value;
+// Shared by search and genre/year discovery: a falsy fetchPage (empty query,
+// no filter) clears the grid and brings the browse extras back.
+async function runGridQuery(tab, fetchPage, retry) {
+  const resultsId = `${tab.prefix}-search-results`;
   const el = document.getElementById(resultsId);
-  if (!query.trim()) {
+  setBrowseExtrasVisible(tab, !fetchPage);
+  if (!fetchPage) {
     gridState.delete(resultsId);
     el.innerHTML = '';
-    setBrowseExtrasVisible(resultsId, true);
     return;
   }
-  setBrowseExtrasVisible(resultsId, false);
-  gridState.set(resultsId, {
-    items: [],
-    page: 0,
-    hasMore: false,
-    onSelect,
-    fetchPage: (page) =>
-      api.searchMovies(query, getTmdbKey(), page).then((r) => ({ results: r.results.filter((m) => m.media_type === mediaType), has_more: r.has_more })),
-  });
+  gridState.set(resultsId, { items: [], page: 0, hasMore: false, onSelect: tab.onSelect, fetchPage });
   try {
     el.innerHTML = skeletonGrid(10);
     await fetchAndRenderPage(resultsId, 1);
   } catch (e) {
-    renderError(el, `Error: ${e}`, () => searchMedia(mediaType, inputId, resultsId, onSelect));
+    renderError(el, `Error: ${e}`, retry);
   }
+}
+
+function searchMedia(tab) {
+  const query = document.getElementById(`${tab.prefix}-search-input`).value;
+  const fetchPage = (page) =>
+    api.searchMovies(query, getTmdbKey(), page).then((r) => ({ results: r.results.filter((m) => m.media_type === tab.mediaType), has_more: r.has_more }));
+  runGridQuery(tab, query.trim() && fetchPage, () => searchMedia(tab));
 }
 
 function populateYearSelect(selectId) {
@@ -976,57 +926,48 @@ function populateYearSelect(selectId) {
       .join('');
 }
 
-async function loadDiscoverResults(mediaType, genreSelectId, yearSelectId, resultsId, onSelect) {
-  const genreId = document.getElementById(genreSelectId).value || undefined;
-  const year = document.getElementById(yearSelectId).value || undefined;
-  const el = document.getElementById(resultsId);
-  if (!genreId && !year) {
-    gridState.delete(resultsId);
-    el.innerHTML = '';
-    setBrowseExtrasVisible(resultsId, true);
-    return;
-  }
-  setBrowseExtrasVisible(resultsId, false);
-  gridState.set(resultsId, { items: [], page: 0, hasMore: false, onSelect, fetchPage: (page) => api.discoverMedia(mediaType, genreId, year, getTmdbKey(), page) });
-  try {
-    el.innerHTML = skeletonGrid(10);
-    await fetchAndRenderPage(resultsId, 1);
-  } catch (e) {
-    renderError(el, `Error: ${e}`, () => loadDiscoverResults(mediaType, genreSelectId, yearSelectId, resultsId, onSelect));
-  }
+function loadDiscoverResults(tab) {
+  const genreId = document.getElementById(`${tab.prefix}-genre-filter`).value || undefined;
+  const year = document.getElementById(`${tab.prefix}-year-filter`).value || undefined;
+  const fetchPage = (page) => api.discoverMedia(tab.mediaType, genreId, year, getTmdbKey(), page);
+  runGridQuery(tab, (genreId || year) && fetchPage, () => loadDiscoverResults(tab));
 }
 
 // Genre options come from TMDB's own /genre list (movie and tv catalogs
 // differ) rather than a hardcoded set, so they can't drift out of sync with
 // what TMDB actually supports filtering by.
-async function populateGenreSelect(selectId, mediaType) {
-  const select = document.getElementById(selectId);
+async function populateGenreSelect(tab) {
+  const select = document.getElementById(`${tab.prefix}-genre-filter`);
   try {
-    const genres = await api.getGenres(mediaType, getTmdbKey());
+    const genres = await api.getGenres(tab.mediaType, getTmdbKey());
     select.innerHTML = '<option value="">All genres</option>' + genres.map((g) => `<option value="${g.id}">${escapeAttr(g.name)}</option>`).join('');
   } catch (e) {
     console.error('get_genres error', e);
   }
 }
 
-function initMediaFilters(mediaType, genreSelectId, yearSelectId, searchInputId, resultsId, onSelect) {
-  populateYearSelect(yearSelectId);
-  populateGenreSelect(genreSelectId, mediaType);
+function initMediaTab(tab) {
+  const p = tab.prefix;
+  slideshows[`${p}-trending`] = createSlideshow(document.getElementById(`${p}-trending-track`), { onSelect: tab.onSelect });
+  wireSearchInput(`${p}-search-btn`, `${p}-search-input`, () => searchMedia(tab));
+  populateYearSelect(`${p}-year-filter`);
+  populateGenreSelect(tab);
   const reload = () => {
-    document.getElementById(searchInputId).value = '';
-    loadDiscoverResults(mediaType, genreSelectId, yearSelectId, resultsId, onSelect);
+    document.getElementById(`${p}-search-input`).value = '';
+    loadDiscoverResults(tab);
   };
-  document.getElementById(genreSelectId).addEventListener('change', reload);
-  document.getElementById(yearSelectId).addEventListener('change', reload);
+  document.getElementById(`${p}-genre-filter`).addEventListener('change', reload);
+  document.getElementById(`${p}-year-filter`).addEventListener('change', reload);
 }
 
-async function loadTrendingByType(mediaType, slideshowKey, trackId) {
-  slideshows[slideshowKey].loading();
+async function loadTrending(tab) {
+  const key = `${tab.prefix}-trending`;
+  slideshows[key].loading();
   try {
-    const items = (await api.getTrendingMoviesTv(getTmdbKey())).filter((m) => m.media_type === mediaType);
-    slideshows[slideshowKey].setItems(items, movieCardHtml);
+    const items = (await api.getTrendingMoviesTv(getTmdbKey())).filter((m) => m.media_type === tab.mediaType);
+    slideshows[key].setItems(items, movieCardHtml);
   } catch (e) {
-    renderError(document.getElementById(trackId), `Error loading trending: ${e}`, () => loadTrendingByType(mediaType, slideshowKey, trackId));
+    renderError(document.getElementById(`${key}-track`), `Error loading trending: ${e}`, () => loadTrending(tab));
   }
 }
 
@@ -1040,10 +981,10 @@ function genreRowCardHtml(item) {
 
 // Jumps to the same filtered grid the Genre dropdown itself drives — a genre
 // row's "See all" card isn't a separate browse surface, just a shortcut into it.
-function goToGenreResults(mediaType, genreSelectId, yearSelectId, resultsId, genreId, onSelect) {
-  document.getElementById(genreSelectId).value = String(genreId);
-  loadDiscoverResults(mediaType, genreSelectId, yearSelectId, resultsId, onSelect);
-  document.getElementById(resultsId).scrollIntoView({ behavior: 'smooth' });
+function goToGenreResults(tab, genreId) {
+  document.getElementById(`${tab.prefix}-genre-filter`).value = String(genreId);
+  loadDiscoverResults(tab);
+  document.getElementById(`${tab.prefix}-search-results`).scrollIntoView({ behavior: 'smooth' });
 }
 
 // A handful of well-known genres get their own "Top X" row beneath
@@ -1059,8 +1000,9 @@ function matchesFeaturedGenre(name, g) {
   return g.name === name || (name === 'Action' && g.name === 'Action & Adventure');
 }
 
-async function loadGenreRows(mediaType, rowsContainerId, genreSelectId, yearSelectId, resultsId, onSelect) {
-  const container = document.getElementById(rowsContainerId);
+async function loadGenreRows(tab) {
+  const { mediaType } = tab;
+  const container = document.getElementById(`${tab.prefix}-genre-rows`);
   let genres;
   try {
     genres = await api.getGenres(mediaType, getTmdbKey());
@@ -1069,17 +1011,21 @@ async function loadGenreRows(mediaType, rowsContainerId, genreSelectId, yearSele
   }
   const featured = FEATURED_GENRE_NAMES.map((name) => genres.find((g) => matchesFeaturedGenre(name, g))).filter(Boolean);
 
+  // Movie and tv genre ids overlap (Comedy is 35 in both) — mediaType has to
+  // be part of the key, or the second tab visited this session steals the
+  // first tab's slideshow instance and DOM node.
+  const keyFor = (g) => `genre-${mediaType}-${g.id}`;
   container.innerHTML = featured
     .map(
       (g) => `
       <div class="section-row">
         <h3 class="sidebar-heading">Top ${escapeAttr(g.name)}</h3>
         <div class="slide-nav-group">
-          <button class="slide-nav" data-target="genre-${mediaType}-${g.id}" data-dir="-1" aria-label="Previous">&#8249;</button>
-          <button class="slide-nav" data-target="genre-${mediaType}-${g.id}" data-dir="1" aria-label="Next">&#8250;</button>
+          <button class="slide-nav" data-target="${keyFor(g)}" data-dir="-1" aria-label="Previous">&#8249;</button>
+          <button class="slide-nav" data-target="${keyFor(g)}" data-dir="1" aria-label="Next">&#8250;</button>
         </div>
       </div>
-      <div class="slide-viewport"><div id="genre-track-${mediaType}-${g.id}" class="slide-track"></div></div>
+      <div class="slide-viewport"><div id="${keyFor(g)}-track" class="slide-track"></div></div>
     `
     )
     .join('');
@@ -1088,39 +1034,27 @@ async function loadGenreRows(mediaType, rowsContainerId, genreSelectId, yearSele
   // of stacking N sequential round trips.
   await Promise.all(
     featured.map(async (g) => {
-      // Movie and tv genre ids overlap (Comedy is 35 in both) — mediaType has
-      // to be part of the key, or the second tab visited this session steals
-      // the first tab's slideshow instance and DOM node (genre-track-35 isn't
-      // unique across tabs either, same fix applies to it above).
-      const key = `genre-${mediaType}-${g.id}`;
-      slideshows[key] = createSlideshow(document.getElementById(`genre-track-${mediaType}-${g.id}`), {
-        onSelect: (item) => (item.__seeAll ? goToGenreResults(mediaType, genreSelectId, yearSelectId, resultsId, g.id, onSelect) : onSelect(item)),
+      const key = keyFor(g);
+      slideshows[key] = createSlideshow(document.getElementById(`${key}-track`), {
+        onSelect: (item) => (item.__seeAll ? goToGenreResults(tab, g.id) : tab.onSelect(item)),
       });
       slideshows[key].loading();
       try {
         const page = await api.discoverMedia(mediaType, g.id, undefined, getTmdbKey(), 1);
         slideshows[key].setItems([...page.results, { __seeAll: true, genreName: g.name }], genreRowCardHtml);
       } catch (e) {
-        renderError(document.getElementById(`genre-track-${mediaType}-${g.id}`), `Error loading ${g.name}: ${e}`, () => {});
+        renderError(document.getElementById(`${key}-track`), `Error loading ${g.name}: ${e}`, () => {});
       }
     })
   );
 }
 
-function loadMoviesTab() {
-  if (moviesLoaded) return;
-  moviesLoaded = true;
-  loadTrendingByType('movie', 'trendingMovies', 'trending-movies-track');
-  loadMediaSpotlight('movie', 'movie-spotlight-card', selectMovie);
-  loadGenreRows('movie', 'movie-genre-rows', 'movie-genre-filter', 'movie-year-filter', 'movie-search-results', selectMovie);
-}
-
-function loadSeriesTab() {
-  if (seriesLoaded) return;
-  seriesLoaded = true;
-  loadTrendingByType('tv', 'trendingSeries', 'trending-series-track');
-  loadMediaSpotlight('tv', 'series-spotlight-card', selectSeries);
-  loadGenreRows('tv', 'series-genre-rows', 'series-genre-filter', 'series-year-filter', 'series-search-results', selectSeries);
+function loadMediaTab(tab) {
+  if (loadedMediaTabs.has(tab)) return;
+  loadedMediaTabs.add(tab);
+  loadTrending(tab);
+  loadMediaSpotlight(tab);
+  loadGenreRows(tab);
 }
 
 function mediaDetailsHtml(item, subParts, overview) {
@@ -1139,45 +1073,36 @@ function mediaDetailsHtml(item, subParts, overview) {
   `;
 }
 
-function movieSubParts(item) {
-  const sub = [];
-  if (item.year) sub.push(item.year);
-  if (item.rating) sub.push(`★ ${item.rating.toFixed(1)}`);
-  return sub;
+// The part of the Movie/Series Details pages they have in common.
+function showMediaDetails(tab, item) {
+  const p = tab.prefix;
+  showView(`${p}-details`);
+  setDetailsBackdrop(`${p}-details-backdrop`, item.image_url);
+  document.getElementById(`${p}-details-container`).innerHTML = mediaDetailsHtml(item, movieSubParts(item), item.overview);
+  const id = `${p}:${item.title}`;
+  wireWishlistButton(`${p}-wishlist-btn`, {
+    id,
+    kind: p,
+    title: item.title,
+    year: item.year,
+    image_url: item.image_url,
+    tmdb_id: item.tmdb_id,
+    release_date: item.release_date,
+  });
+  wireWatchedButton(`${p}-watched-btn`, { id, kind: p, title: item.title });
+  // Movies saved to Continue Watching before tmdb_id was stored there have
+  // nothing to look recommendations up by.
+  loadRecommendations(`${p}Recs`, `${p}-recs-track`, tab.onSelect, movieCardHtml,
+    item.tmdb_id && (() => api.getRecommendations(tab.mediaType, item.tmdb_id, getTmdbKey())));
 }
 
 function selectMovie(movie) {
-  showView('movie-details');
-  setDetailsBackdrop('movie-details-backdrop', movie.image_url);
-  document.getElementById('movie-details-container').innerHTML = mediaDetailsHtml(movie, movieSubParts(movie), movie.overview);
+  showMediaDetails(MEDIA_TABS.movie, movie);
   document.getElementById('movie-watch-btn').onclick = () => selectMovieToWatch(movie);
-  wireWishlistButton('movie-wishlist-btn', {
-    id: `movie:${movie.title}`,
-    kind: 'movie',
-    title: movie.title,
-    year: movie.year,
-    image_url: movie.image_url,
-    tmdb_id: movie.tmdb_id,
-    release_date: movie.release_date,
-  });
-  wireWatchedButton('movie-watched-btn', { id: `movie:${movie.title}`, kind: 'movie', title: movie.title });
-  loadMediaRecommendations('movie', movie.tmdb_id, 'movie-recs-track', 'movieRecs', selectMovie);
 }
 
 async function selectSeries(series) {
-  showView('series-details');
-  setDetailsBackdrop('series-details-backdrop', series.image_url);
-  document.getElementById('series-details-container').innerHTML = mediaDetailsHtml(series, movieSubParts(series), series.overview);
-  wireWishlistButton('series-wishlist-btn', {
-    id: `series:${series.title}`,
-    kind: 'series',
-    title: series.title,
-    year: series.year,
-    image_url: series.image_url,
-    tmdb_id: series.tmdb_id,
-  });
-  wireWatchedButton('series-watched-btn', { id: `series:${series.title}`, kind: 'series', title: series.title });
-  loadMediaRecommendations('tv', series.tmdb_id, 'series-recs-track', 'seriesRecs', selectSeries);
+  showMediaDetails(MEDIA_TABS.tv, series);
 
   const seasonsEl = document.getElementById('series-season-buttons');
   const episodesEl = document.getElementById('series-episodes-list');
@@ -1308,8 +1233,8 @@ function sourceLabel(option) {
 // mirrors is 0 for MovieBox (no such concept there — see StreamOption in
 // models.rs), so this only ever renders for 4KHDHub options, matching
 // moviebox-tui's own "N mirrors" per-encode display.
-function mirrorLabel(option) {
-  return option.mirrors ? ` · ${option.mirrors} mirror${option.mirrors === 1 ? '' : 's'}` : '';
+function mirrorText(option) {
+  return option.mirrors ? `${option.mirrors} mirror${option.mirrors === 1 ? '' : 's'}` : '';
 }
 
 // 4KHDHub's uploader is that release's full filename (see extract_stream_options
@@ -1341,7 +1266,8 @@ function streamOptionsHtml(options) {
       html += `<optgroup label="${o.resolution}p">`;
       lastResolution = o.resolution;
     }
-    html += `<option value="${i}">${escapeAttr(sourceLabel(o))} · ${escapeAttr(o.codec)} · ${escapeAttr(o.size)}${mirrorLabel(o)} · ${escapeAttr(shortUploader(o))}</option>`;
+    const label = [sourceLabel(o), o.codec, o.size, mirrorText(o), shortUploader(o)].filter(Boolean).join(' · ');
+    html += `<option value="${i}">${escapeAttr(label)}</option>`;
   });
   if (lastResolution !== null) html += '</optgroup>';
   return html;
@@ -1396,9 +1322,8 @@ async function loadStreamOptions(title, season, episode, subjectId, year) {
   updateDownloadEligibility();
   const selected = currentStreamOptions[0];
   setPlayerStatus(`${currentStreamOptions.length} source${currentStreamOptions.length === 1 ? '' : 's'} found · ${sourceLabel(selected)} ${selected.resolution}p selected`);
-  refreshSubtitleOptions();
-  updateWatchMetaRow();
-  updateSettingsSummary();
+  updateWatchSummary();
+  maybeAutoplay();
 }
 
 // Bound once — loadStreamOptions only ever replaces the select's innerHTML
@@ -1408,9 +1333,7 @@ function initStreamOptionsSeg() {
   const seg = document.getElementById('stream-options-seg');
   seg.addEventListener('change', () => {
     updateDownloadEligibility();
-    refreshSubtitleOptions();
-    updateWatchMetaRow();
-    updateSettingsSummary();
+    updateWatchSummary();
   });
 }
 
@@ -1441,50 +1364,28 @@ function initWatchSettingsToggle() {
   });
 }
 
-// The player panel's meta row states what the play button will actually
-// launch with — recomputed on entry and whenever a setting changes, never
-// left as static copy (see README "Watch Episode page redesign").
-function updateWatchMetaRow() {
+// Recomputed on entry and whenever a setting changes, never left as static
+// copy (see README "Watch Episode page redesign"):
+// - the player panel's meta row states what Play will actually launch with;
+// - the settings header's summary is what makes collapsing the panel safe.
+function updateWatchSummary() {
   if (!pendingPlay) return;
+  const summary = document.getElementById('watch-settings-summary');
   if (pendingPlay.kind === 'anime') {
-    renderMetaParts('watch-player-meta', [QUALITY_LABELS[getSelectedQuality()] || 'Best quality', 'ani-cli']);
+    const quality = QUALITY_LABELS[getSelectedQuality()] || 'Best quality';
+    renderMetaParts('watch-player-meta', [quality, 'ani-cli']);
+    summary.textContent = quality;
     return;
   }
   const option = getSelectedStreamOption();
-  if (!option) {
-    document.getElementById('watch-player-meta').innerHTML = '';
-    return;
-  }
-  renderMetaParts('watch-player-meta', [
-    `${option.resolution}p`,
-    sourceLabel(option),
-    option.codec,
-    option.size,
-    option.mirrors ? `${option.mirrors} mirror${option.mirrors === 1 ? '' : 's'}` : '',
-  ]);
-}
-
-// The settings header's summary is what makes collapsing the panel safe —
-// it must always reflect live state, so it's recomputed alongside the meta
-// row above.
-function updateSettingsSummary() {
-  const el = document.getElementById('watch-settings-summary');
-  if (!pendingPlay) return;
-  if (pendingPlay.kind === 'anime') {
-    el.textContent = QUALITY_LABELS[getSelectedQuality()] || 'Best quality';
-    return;
-  }
-  const option = getSelectedStreamOption();
-  const parts = [];
-  if (option) parts.push(`${option.resolution}p`, sourceLabel(option));
+  renderMetaParts('watch-player-meta', option ? [`${option.resolution}p`, sourceLabel(option), option.codec, option.size, mirrorText(option)] : []);
+  const parts = option ? [`${option.resolution}p`, sourceLabel(option)] : [];
   const langText = document.getElementById('watch-language-select').selectedOptions[0]?.textContent;
   if (langText && langText !== 'Default') parts.push(langText);
-  const subText = document.getElementById('watch-subtitle-select').selectedOptions[0]?.textContent;
-  parts.push(subText && subText !== 'None' ? subText : 'No subtitles');
-  el.textContent = parts.join(' · ');
+  summary.textContent = parts.join(' · ');
 }
 
-// ---------- Movies/series: language picker + subtitle-select download fallback ----------
+// ---------- Movies/series: language picker + download fallback ----------
 
 // Caches the MovieBox subject (and its dub/language alternates) per title so
 // stepping between episodes of the same series doesn't re-resolve it, but a
@@ -1528,54 +1429,21 @@ function initWatchLanguageSelect() {
   document.getElementById('watch-language-select').addEventListener('change', (e) => {
     if (!pendingPlay || !currentWatchSubject) return;
     selectedLanguageSubjectId = e.target.value || null;
-    const season = pendingPlay.kind === 'series' ? pendingPlay.season : 0;
-    const episode = pendingPlay.kind === 'series' ? pendingPlay.episode : 0;
+    const { season, episode } = mediaPlayDetails(pendingPlay);
     loadStreamOptions(pendingPlay.title, season, episode, selectedLanguageSubjectId || undefined, pendingPlay.year);
   });
-}
-
-function getLastSubtitleLang() {
-  return localStorage.getItem('trela_last_subtitle_lang') || '';
-}
-
-// Subtitles are keyed by resource (subject_id + resource_id), so they're
-// re-fetched whenever the selected stream option changes, not just once.
-async function refreshSubtitleOptions() {
-  const select = document.getElementById('watch-subtitle-select');
-  select.innerHTML = '<option value="">None</option>';
-  const option = getSelectedStreamOption();
-  // 4KHDHub subtitles (if any) are attached automatically when the link is
-  // resolved at play time — there's no per-resource picker for that source.
-  if (!option || option.fourk_release) return;
-  try {
-    const subtitles = await api.getSubtitleOptions(option.subject_id, option.resource_id);
-    select.innerHTML += subtitles.map((s) => `<option value="${escapeAttr(s.url)}">${escapeAttr(s.language)}</option>`).join('');
-    // Subtitles have no stable code across titles, just a human-readable
-    // language name — match the last one picked by that name.
-    const preferred = getLastSubtitleLang();
-    const match = preferred && Array.from(select.options).find((o) => o.textContent === preferred);
-    if (match) select.value = match.value;
-  } catch (e) {
-    console.error('get_subtitle_options error', e);
-  }
 }
 
 function initPlaybackMemory() {
   document.querySelectorAll('input[name="quality"]').forEach((el) => {
     el.addEventListener('change', (e) => {
       localStorage.setItem('trela_last_quality', e.target.value);
-      updateWatchMetaRow();
-      updateSettingsSummary();
+      updateWatchSummary();
     });
-  });
-  document.getElementById('watch-subtitle-select').addEventListener('change', (e) => {
-    localStorage.setItem('trela_last_subtitle_lang', e.target.selectedOptions[0]?.textContent || '');
-    updateSettingsSummary();
   });
 }
 
 function setDownloadUiVisible(visible) {
-  document.getElementById('watch-subtitle-wrap').classList.toggle('hidden', !visible);
   document.getElementById('download-wrap').classList.toggle('hidden', !visible);
 }
 
@@ -1583,6 +1451,33 @@ function setDownloadProgress(percent, statusText) {
   document.getElementById('download-progress-wrap').classList.toggle('hidden', percent === null);
   if (percent !== null) document.getElementById('download-progress-fill').style.width = `${Math.min(100, Math.max(0, percent))}%`;
   document.getElementById('download-progress-status').textContent = statusText || '';
+}
+
+// Everything Play and Download-and-play derive from a movie/series
+// pendingPlay. The id is kind-prefixed (unlike the bare-title anime id) so a
+// movie and an anime that happen to share a title don't overwrite each
+// other, and doubles as mpv's watch_id so the eventual playback-progress
+// event (see initPlaybackProgressEvents) can be matched back to this exact
+// entry even after the user has navigated elsewhere. start_download in
+// movplayer.rs builds the same id.
+function mediaPlayDetails(play) {
+  const isSeries = play.kind === 'series';
+  const id = `${play.kind}:${play.title}`;
+  return {
+    watchId: id,
+    windowTitle: isSeries ? `${play.title} S${play.season}E${play.episode}` : play.title,
+    season: isSeries ? play.season : 0,
+    episode: isSeries ? play.episode : 0,
+    entry: {
+      id,
+      kind: play.kind,
+      title: play.title,
+      year: play.year,
+      ...(isSeries ? { season: play.season, episode: play.episode } : {}),
+      tmdb_id: play.tmdb_id,
+      image_url: play.image_url,
+    },
+  };
 }
 
 function formatBytes(bytes) {
@@ -1601,34 +1496,17 @@ async function startDownloadAndPlay() {
   if (!option || !isDownloadable(option)) return;
 
   const downloadBtn = document.getElementById('download-btn');
-  const subtitleUrl = document.getElementById('watch-subtitle-select').value || undefined;
-  const windowTitle = pendingPlay.kind === 'movie' ? pendingPlay.title : `${pendingPlay.title} S${pendingPlay.season}E${pendingPlay.episode}`;
-  const season = pendingPlay.kind === 'series' ? pendingPlay.season : 0;
-  const episode = pendingPlay.kind === 'series' ? pendingPlay.episode : 0;
+  const { windowTitle, season, episode, entry } = mediaPlayDetails(pendingPlay);
 
   downloadBtn.disabled = true;
   setDownloadProgress(0, 'Starting download...');
   try {
-    await api.startDownload(option.resource_link, pendingPlay.title, season, episode, windowTitle, subtitleUrl);
-    // Mirrors the saveContinueWatching call in startPlayback's movie/series
-    // branch — start_download spawns mpv (with the same watch_id scheme)
-    // once the download finishes, so this path needs to join Continue
-    // Watching too or its progress-bar events never have an entry to update.
-    const watchId = pendingPlay.kind === 'movie' ? `movie:${pendingPlay.title}` : `series:${pendingPlay.title}`;
-    saveContinueWatching(
-      pendingPlay.kind === 'movie'
-        ? { id: watchId, kind: 'movie', title: pendingPlay.title, year: pendingPlay.year, tmdb_id: pendingPlay.tmdb_id, image_url: pendingPlay.image_url }
-        : {
-            id: watchId,
-            kind: 'series',
-            title: pendingPlay.title,
-            year: pendingPlay.year,
-            season: pendingPlay.season,
-            episode: pendingPlay.episode,
-            tmdb_id: pendingPlay.tmdb_id,
-            image_url: pendingPlay.image_url,
-          }
-    );
+    // Every subtitle comes along; pick one from the player's CC menu.
+    await api.startDownload(option.resource_link, pendingPlay.title, season, episode, windowTitle, option.subject_id, option.resource_id);
+    // start_download spawns mpv (with the same watch_id) once the download
+    // finishes, so this path needs to join Continue Watching too or its
+    // progress-bar events never have an entry to update.
+    saveContinueWatching(entry);
   } catch (e) {
     downloadBtn.disabled = false;
     setDownloadProgress(null, '');
@@ -1711,6 +1589,466 @@ function initPlaybackProgressEvents() {
   });
 }
 
+// ---------- Embedded player ----------
+
+// mpv renders into a native window layered on top of the page (embed.rs);
+// this keeps that window lined up with #watch-video. A native window paints
+// over all HTML, so the video is hidden whenever an overlay (palette,
+// notifications) is open, and clipped below the sticky header so scrolling
+// never slides it over the nav.
+let playerActive = false;
+let lastBoundsKey = '';
+let boundsFrame = 0;
+
+function isFullscreenPlayer() {
+  return document.body.classList.contains('player-fullscreen');
+}
+
+function computePlayerBounds() {
+  if (!playerActive || document.getElementById('view-watching').classList.contains('hidden')) return null;
+  if (document.querySelector('.dialog-backdrop:not(.hidden), .stream-dropdown:not(.hidden)')) return null;
+  const slot = document.getElementById('watch-video').getBoundingClientRect();
+  const fullscreen = isFullscreenPlayer();
+  const top = fullscreen ? 0 : Math.max(0, document.querySelector('header.nav').getBoundingClientRect().bottom);
+  // Fullscreen video covers the whole screen; while the controls are up, the
+  // strip they sit in is cut out of it so they show through at the bottom.
+  const controlsHeight = fullscreen && !document.body.classList.contains('pc-idle')
+    ? document.getElementById('player-controls').getBoundingClientRect().height
+    : 0;
+  const clip = { left: 0, top, width: window.innerWidth, height: window.innerHeight - top - controlsHeight };
+  const radius = fullscreen ? 0 : parseFloat(getComputedStyle(document.getElementById('watch-player')).borderTopLeftRadius) || 0;
+  const px = (v) => Math.round(v * (window.devicePixelRatio || 1));
+  return {
+    x: px(slot.left), y: px(slot.top), width: px(slot.width), height: px(slot.height),
+    clipX: px(clip.left), clipY: px(clip.top), clipWidth: px(clip.width), clipHeight: px(clip.height),
+    radius: px(radius),
+    // Open control-bar menus pop up over the video: cut them out of it.
+    holes: [...document.querySelectorAll('.pc-menu:not(.hidden)')].map((el) => {
+      const r = el.getBoundingClientRect();
+      return { x: px(r.left), y: px(r.top), width: px(r.width), height: px(r.height) };
+    }),
+  };
+}
+
+// Coalesced to one IPC call per frame, and only when something moved.
+function schedulePlayerBounds() {
+  if (boundsFrame) return;
+  boundsFrame = requestAnimationFrame(() => {
+    boundsFrame = 0;
+    const bounds = computePlayerBounds();
+    const key = JSON.stringify(bounds);
+    if (key === lastBoundsKey) return;
+    lastBoundsKey = key;
+    api.playerSetBounds(bounds).catch(() => {});
+  });
+}
+
+function setPlayerFullscreen(on) {
+  on = on && playerActive;
+  if (isFullscreenPlayer() === on) return;
+  document.body.classList.toggle('player-fullscreen', on);
+  document.getElementById('player-fullscreen-btn').innerHTML = on ? ICONS.fsExit : ICONS.fsEnter;
+  api.playerSetFullscreen(on).catch(() => {});
+  if (on) pokeControls();
+  else {
+    clearTimeout(controlsIdleTimer);
+    setControlsIdle(false);
+  }
+  schedulePlayerBounds();
+}
+
+// Fullscreen only: the controls (and the cursor) hide after a few seconds
+// without mouse/keyboard activity, unless the mouse is resting on them.
+const CONTROLS_IDLE_MS = 3000;
+let controlsIdleTimer = 0;
+
+function setControlsIdle(idle) {
+  if (document.body.classList.contains('pc-idle') === idle) return;
+  document.body.classList.toggle('pc-idle', idle);
+  api.playerSetCursorHidden(idle).catch(() => {});
+  schedulePlayerBounds();
+}
+
+function pokeControls() {
+  if (!isFullscreenPlayer()) return;
+  setControlsIdle(false);
+  clearTimeout(controlsIdleTimer);
+  controlsIdleTimer = setTimeout(() => {
+    if (document.getElementById('player-controls').matches(':hover') || openMenuId()) pokeControls();
+    else setControlsIdle(true);
+  }, CONTROLS_IDLE_MS);
+}
+
+function setPlayerActive(active) {
+  playerActive = active;
+  document.getElementById('watch-player').classList.toggle('is-playing', active);
+  if (!active) setPlayerFullscreen(false);
+  schedulePlayerBounds();
+}
+
+// ---------- Embedded player: control bar ----------
+
+// mpv's own on-screen controls are off (--osc=no); this bar, fed by mpv's
+// property-change events (embed.rs forwards them as 'player-state'), is the
+// player UI. Every control sends a plain mpv IPC command.
+const svg = (body, extra = '') =>
+  `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"${extra}>${body}</svg>`;
+const ICONS = {
+  play: svg('<path d="M7 4.6v14.8c0 .8.9 1.3 1.6.9l11.3-7.4a1 1 0 0 0 0-1.8L8.6 3.7c-.7-.4-1.6.1-1.6.9z"/>'),
+  pause: svg('<rect x="6" y="4.5" width="4" height="15" rx="1.2"/><rect x="14" y="4.5" width="4" height="15" rx="1.2"/>'),
+  volume: svg('<path d="M11 5 6.5 9H3.5v6h3L11 19z"/><path d="M15.5 9a4 4 0 0 1 0 6"/><path d="M18.5 6.5a8 8 0 0 1 0 11"/>'),
+  muted: svg('<path d="M11 5 6.5 9H3.5v6h3L11 19z"/><path d="m22 9.5-5 5M17 9.5l5 5"/>'),
+  fsEnter: svg('<path d="M4 9V6a2 2 0 0 1 2-2h3M20 9V6a2 2 0 0 0-2-2h-3M4 15v3a2 2 0 0 0 2 2h3M20 15v3a2 2 0 0 1-2 2h-3"/>'),
+  fsExit: svg('<path d="M9 4v3a2 2 0 0 1-2 2H4M15 4v3a2 2 0 0 0 2 2h3M9 20v-3a2 2 0 0 0-2-2H4M15 20v-3a2 2 0 0 1 2-2h3"/>'),
+  check: svg('<path d="m5 12.5 4.5 4.5L19 7.5"/>'),
+};
+
+const SEEK_STEP = 10;
+const VOLUME_STEP = 5;
+const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+const mpv = (...args) => api.playerCommand(...args).catch(() => {});
+
+let ps = null; // latest mpv state for the playing session
+let seekDragging = false;
+
+function freshPlayerState() {
+  return {
+    pause: false, duration: 0, timePos: 0, cacheTime: 0, buffering: false, seeking: false,
+    volume: 100, mute: false, speed: 1, tracks: [], chapters: [], subChoiceMade: false,
+  };
+}
+
+function formatClock(seconds) {
+  const t = Math.max(0, Math.floor(seconds || 0));
+  const h = Math.floor(t / 3600);
+  const m = Math.floor((t % 3600) / 60);
+  const sec = String(t % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${String(m).padStart(2, '0')}:${sec}`;
+}
+
+function renderSeek(position = ps.timePos) {
+  const seek = document.getElementById('pc-seek');
+  const dur = ps.duration || 0;
+  seek.max = String(dur);
+  seek.disabled = !dur;
+  if (!seekDragging) seek.value = String(position);
+  const pct = (v) => (dur ? `${Math.min(100, Math.max(0, (v / dur) * 100))}%` : '0%');
+  document.getElementById('pc-played').style.width = pct(position);
+  document.getElementById('pc-buffered').style.width = pct(Math.max(position, ps.cacheTime || 0));
+  document.getElementById('pc-time-cur').textContent = formatClock(position);
+  document.getElementById('pc-time-dur').textContent = dur ? formatClock(dur) : '--:--';
+}
+
+// Chapter starts (intro/OP/ED/...) split the track into segments, drawn as gaps.
+function renderChapters() {
+  const dur = ps.duration || 0;
+  const starts = dur ? ps.chapters.map((c) => c.time).filter((t) => t > 0.5 && t < dur - 0.5) : [];
+  document.getElementById('pc-chapters').innerHTML = starts
+    .map((t) => `<span class="pc-chapter-gap" style="left:${(t / dur) * 100}%"></span>`)
+    .join('');
+}
+
+function renderPlayButton() {
+  const btn = document.getElementById('pc-play');
+  btn.innerHTML = ps.pause ? ICONS.play : ICONS.pause;
+  btn.title = ps.pause ? 'Play (Space)' : 'Pause (Space)';
+  btn.setAttribute('aria-label', ps.pause ? 'Play' : 'Pause');
+}
+
+function renderVolume() {
+  const silent = ps.mute || ps.volume === 0;
+  const btn = document.getElementById('pc-mute');
+  btn.innerHTML = silent ? ICONS.muted : ICONS.volume;
+  btn.title = ps.mute ? 'Unmute (M)' : 'Mute (M)';
+  const input = document.getElementById('pc-volume');
+  input.value = String(Math.round(ps.volume));
+  input.style.setProperty('--fill', `${ps.mute ? 0 : Math.min(100, ps.volume)}%`);
+}
+
+function trackLabel(t) {
+  const lang = t.lang ? t.lang.toUpperCase() : '';
+  if (t.title && lang && !t.title.toUpperCase().includes(lang)) return `${t.title} (${lang})`;
+  return t.title || lang || `Track ${t.id}`;
+}
+
+// ----- pop-up menus (subtitles / audio / settings) -----
+
+function openMenuId() {
+  return document.querySelector('.pc-menu:not(.hidden)')?.id || null;
+}
+
+function closeMenus() {
+  document.querySelectorAll('.pc-menu:not(.hidden)').forEach((m) => m.classList.add('hidden'));
+  document.querySelectorAll('.pc-btn[data-menu]').forEach((b) => b.classList.remove('is-open'));
+  schedulePlayerBounds();
+}
+
+function toggleMenu(id) {
+  const wasOpen = openMenuId() === id;
+  closeMenus();
+  if (wasOpen) return;
+  document.getElementById(id).classList.remove('hidden');
+  document.querySelector(`.pc-btn[data-menu="${id}"]`).classList.add('is-open');
+  schedulePlayerBounds();
+}
+
+// items: [{ value, label, selected }]
+function renderMenu(id, heading, items) {
+  document.getElementById(id).innerHTML =
+    `<div class="pc-menu-heading">${escapeAttr(heading)}</div>` +
+    (items.length
+      ? items.map((it) => `<button type="button" class="pc-menu-item${it.selected ? ' is-selected' : ''}" role="menuitemradio" aria-checked="${it.selected}" data-value="${escapeAttr(String(it.value))}"><span class="pc-menu-check">${ICONS.check}</span><span class="pc-menu-label">${escapeAttr(it.label)}</span></button>`).join('')
+      : '<div class="pc-menu-empty">None available</div>');
+}
+
+// The last subtitle picked (by label, since track ids differ per file) is
+// picked again automatically when a new video offers the same one.
+// Re-checked on every track-list update, not just the first: MovieBox's
+// subtitles are added one sub-add at a time after playback starts, so the
+// remembered one is often not in the first list that has any subtitles.
+// Stops once it has applied, or once the user picked something themselves.
+function applyRememberedSubtitle(subs) {
+  if (ps.subChoiceMade || subs.some((t) => t.selected)) return;
+  const remembered = localStorage.getItem('trela_sub_label');
+  if (!remembered || remembered === 'no') return;
+  const match = subs.find((t) => trackLabel(t) === remembered);
+  if (!match) return;
+  ps.subChoiceMade = true;
+  mpv('set_property', 'sid', match.id);
+}
+
+function renderTracks() {
+  const subs = ps.tracks.filter((t) => t.type === 'sub');
+  const audio = ps.tracks.filter((t) => t.type === 'audio');
+  renderMenu('pc-sub-menu', 'Subtitles', [
+    { value: 'no', label: 'Off', selected: !subs.some((t) => t.selected) },
+    ...subs.map((t) => ({ value: t.id, label: trackLabel(t), selected: !!t.selected })),
+  ]);
+  document.getElementById('pc-sub-btn').classList.toggle('is-active', subs.some((t) => t.selected));
+  renderMenu('pc-audio-menu', 'Audio', audio.map((t) => ({ value: t.id, label: trackLabel(t), selected: !!t.selected })));
+  document.getElementById('pc-audio-anchor').classList.toggle('hidden', audio.length < 2);
+  applyRememberedSubtitle(subs);
+}
+
+function renderSpeedMenu() {
+  renderMenu('pc-settings-menu', 'Playback speed', SPEEDS.map((v) => ({ value: v, label: v === 1 ? 'Normal' : `${v}×`, selected: v === ps.speed })));
+}
+
+function renderBuffering() {
+  document.getElementById('pc-buffering').classList.toggle('hidden', !(ps.buffering || (ps.seeking && !ps.pause)));
+}
+
+function onPlayerState({ name, data }) {
+  if (!ps) return;
+  switch (name) {
+    case 'pause': ps.pause = !!data; renderPlayButton(); renderBuffering(); break;
+    case 'duration': ps.duration = data || 0; renderSeek(); renderChapters(); break;
+    case 'time-pos': if (data != null) { ps.timePos = data; renderSeek(); } break;
+    case 'demuxer-cache-time': ps.cacheTime = data || 0; renderSeek(); break;
+    case 'paused-for-cache': ps.buffering = !!data; renderBuffering(); break;
+    case 'seeking': ps.seeking = !!data; renderBuffering(); break;
+    case 'volume': if (data != null) { ps.volume = data; renderVolume(); } break;
+    case 'mute': ps.mute = !!data; renderVolume(); break;
+    case 'speed': if (data != null) { ps.speed = data; renderSpeedMenu(); } break;
+    case 'track-list': ps.tracks = Array.isArray(data) ? data : []; renderTracks(); break;
+    case 'chapter-list': ps.chapters = Array.isArray(data) ? data : []; renderChapters(); break;
+  }
+}
+
+// What's playing, shown in the bar: set by enterWatching for each title.
+let nowPlayingInfo = { sub: '', main: '', chip: '' };
+
+function renderNowPlaying() {
+  document.getElementById('pc-title-sub').textContent = nowPlayingInfo.sub;
+  document.getElementById('pc-title-main').textContent = nowPlayingInfo.main;
+  const chip = document.getElementById('pc-ep-chip');
+  chip.textContent = nowPlayingInfo.chip;
+  chip.classList.toggle('hidden', !nowPlayingInfo.chip);
+  document.getElementById('pc-next').classList.toggle('hidden', !currentEpisodeNav?.onNext);
+}
+
+function resetPlayerControls() {
+  ps = freshPlayerState();
+  seekDragging = false;
+  closeMenus();
+  renderSeek();
+  renderChapters();
+  renderPlayButton();
+  renderVolume();
+  renderTracks();
+  renderSpeedMenu();
+  renderBuffering();
+  renderNowPlaying();
+}
+
+// +exact: a plain relative seek snaps to the nearest keyframe, which can be
+// several seconds off in either direction.
+function seekBy(seconds) {
+  mpv('seek', seconds, 'relative+exact');
+}
+
+function setVolume(volume) {
+  const v = Math.min(100, Math.max(0, Math.round(volume)));
+  try { localStorage.setItem('trela_volume', String(v)); } catch { /* not essential */ }
+  // Applied locally right away: holding ↓ fires faster than mpv echoes back.
+  if (ps) {
+    ps.volume = v;
+    renderVolume();
+  }
+  mpv('set_property', 'volume', v);
+  if (ps?.mute && v > 0) mpv('set_property', 'mute', false);
+}
+
+// Next episode from the bar keeps watching: it opens the next episode and
+// presses Play as soon as that episode's sources are ready.
+let autoplayPending = false;
+function maybeAutoplay() {
+  if (!autoplayPending || document.getElementById('play-btn').disabled) return;
+  autoplayPending = false;
+  startPlayback();
+}
+
+function initPlayerControls() {
+  document.getElementById('pc-play').addEventListener('click', () => mpv('cycle', 'pause'));
+  document.getElementById('pc-back').addEventListener('click', () => seekBy(-SEEK_STEP));
+  document.getElementById('pc-fwd').addEventListener('click', () => seekBy(SEEK_STEP));
+  document.getElementById('pc-mute').addEventListener('click', () => mpv('cycle', 'mute'));
+  document.getElementById('pc-volume').addEventListener('input', (e) => setVolume(Number(e.target.value)));
+  document.getElementById('pc-next').addEventListener('click', () => {
+    if (!currentEpisodeNav?.onNext) return;
+    autoplayPending = true;
+    currentEpisodeNav.onNext();
+    maybeAutoplay();
+  });
+
+  document.querySelectorAll('.pc-btn[data-menu]').forEach((btn) =>
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleMenu(btn.dataset.menu);
+    })
+  );
+  const onPick = {
+    'pc-sub-menu': (value, label) => {
+      if (ps) ps.subChoiceMade = true;
+      mpv('set_property', 'sid', value === 'no' ? 'no' : Number(value));
+      try { localStorage.setItem('trela_sub_label', value === 'no' ? 'no' : label); } catch { /* not essential */ }
+    },
+    'pc-audio-menu': (value) => mpv('set_property', 'aid', Number(value)),
+    'pc-settings-menu': (value) => mpv('set_property', 'speed', Number(value)),
+  };
+  Object.entries(onPick).forEach(([id, pick]) =>
+    document.getElementById(id).addEventListener('click', (e) => {
+      const item = e.target.closest('.pc-menu-item');
+      if (!item) return;
+      pick(item.dataset.value, item.querySelector('.pc-menu-label').textContent);
+      closeMenus();
+    })
+  );
+  document.addEventListener('click', (e) => {
+    if (openMenuId() && !e.target.closest('.pc-menu-anchor')) closeMenus();
+  });
+
+  // Dragging only previews (time label + fill); the seek happens on release.
+  const seek = document.getElementById('pc-seek');
+  seek.addEventListener('input', () => {
+    seekDragging = true;
+    renderSeek(Number(seek.value));
+  });
+  seek.addEventListener('change', () => {
+    seekDragging = false;
+    mpv('seek', Number(seek.value), 'absolute');
+  });
+
+  // Hover tooltip with the time under the cursor.
+  const wrap = document.getElementById('pc-seek-wrap');
+  const tip = document.getElementById('pc-seek-tip');
+  wrap.addEventListener('mousemove', (e) => {
+    if (!ps?.duration) return;
+    const rect = wrap.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    tip.textContent = formatClock(ratio * ps.duration);
+    tip.style.left = `${ratio * 100}%`;
+    tip.classList.remove('hidden');
+  });
+  wrap.addEventListener('mouseleave', () => tip.classList.add('hidden'));
+
+  // Keyboard focus never moves into the video (embed.rs), so these work
+  // whenever the Watching page is up and playing.
+  document.addEventListener('keydown', (e) => {
+    if (!playerActive || document.getElementById('view-watching').classList.contains('hidden')) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const el = e.target instanceof Element ? e.target : null;
+    if (el?.closest('input:not([type="range"]), select, textarea, [contenteditable="true"]')) return;
+    if (el?.closest('button') && (e.key === ' ' || e.key === 'Enter')) return; // let buttons click
+    const actions = {
+      ' ': () => mpv('cycle', 'pause'),
+      k: () => mpv('cycle', 'pause'),
+      ArrowLeft: () => seekBy(-SEEK_STEP),
+      ArrowRight: () => seekBy(SEEK_STEP),
+      j: () => seekBy(-SEEK_STEP),
+      l: () => seekBy(SEEK_STEP),
+      ArrowUp: () => setVolume((ps?.volume ?? 100) + VOLUME_STEP),
+      ArrowDown: () => setVolume((ps?.volume ?? 100) - VOLUME_STEP),
+      m: () => mpv('cycle', 'mute'),
+      f: () => setPlayerFullscreen(!isFullscreenPlayer()),
+    };
+    const action = actions[e.key.length === 1 ? e.key.toLowerCase() : e.key];
+    if (!action) return;
+    e.preventDefault();
+    pokeControls();
+    action();
+  });
+
+  document.getElementById('player-fullscreen-btn').innerHTML = ICONS.fsEnter;
+  resetPlayerControls();
+}
+
+function initEmbeddedPlayer() {
+  onEvent('player-started', () => {
+    // Download & Play starts mpv whenever the download finishes, which can
+    // be after the user wandered off the Watching page.
+    if (document.getElementById('view-watching').classList.contains('hidden')) showView('watching');
+    resetPlayerControls();
+    const savedVolume = Number(localStorage.getItem('trela_volume'));
+    if (localStorage.getItem('trela_volume') !== null && Number.isFinite(savedVolume)) mpv('set_property', 'volume', savedVolume);
+    setPlayerActive(true);
+  });
+  onEvent('player-closed', () => {
+    setPlayerActive(false);
+    setPlayerStatus('Playback ended — press Play to watch again');
+  });
+  onEvent('player-state', onPlayerState);
+  // Double-click on the video (embed.rs host_proc; a single click pauses there).
+  onEvent('player-fullscreen', (mode) => setPlayerFullscreen(mode === 'toggle' ? !isFullscreenPlayer() : mode === 'on'));
+  // Mouse moved over / clicked the video. A click also releases focus from
+  // whatever control was last used (e.g. the CC menu), so Space and the
+  // arrow keys go back to controlling playback.
+  onEvent('player-activity', (kind) => {
+    if (kind === 'click') {
+      closeMenus();
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    }
+    pokeControls();
+  });
+  document.getElementById('player-controls').addEventListener('mousemove', pokeControls);
+
+  document.getElementById('player-stop-btn').addEventListener('click', () => api.playerStop().catch(() => {}));
+  document.getElementById('player-fullscreen-btn').addEventListener('click', () => setPlayerFullscreen(!isFullscreenPlayer()));
+  // Esc closes an open menu first, then leaves fullscreen.
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (openMenuId()) closeMenus();
+    else setPlayerFullscreen(false);
+  });
+  initPlayerControls();
+
+  new ResizeObserver(schedulePlayerBounds).observe(document.getElementById('watch-video'));
+  window.addEventListener('scroll', schedulePlayerBounds, { passive: true });
+  window.addEventListener('resize', schedulePlayerBounds);
+  // Views, overlays and the playing state are all class toggles.
+  new MutationObserver(schedulePlayerBounds).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['class'] });
+}
+
 // target: a view name to show, or a function that opens the page itself (a
 // resumed entry's Details page has to be built, not just shown).
 let watchingBackAction = null;
@@ -1724,7 +2062,9 @@ function setWatchingBackTarget(target, crumbTitle) {
 // Navigates to the Watching page for the chosen episode but does not start
 // playback yet — the user picks a quality and clicks Play, so the
 // resolution choice stays a real GUI control instead of a terminal menu.
+let currentEpisodeNav = null;
 function setEpisodeNav(nav) {
+  currentEpisodeNav = nav;
   const wrap = document.getElementById('episode-nav');
   const prevBtn = document.getElementById('episode-prev-btn');
   const nextBtn = document.getElementById('episode-next-btn');
@@ -1761,7 +2101,18 @@ function sequentialNav(current, onGo) {
   return { onPrev: n > 1 ? () => onGo(cast(n - 1)) : null, onNext: () => onGo(cast(n + 1)) };
 }
 
+function nowPlayingFor(play, title) {
+  if (play.kind === 'anime') {
+    const total = play.anime.episodes;
+    return { sub: title, main: `Episode ${play.episodeNum}`, chip: `EP ${play.episodeNum}${total ? ` / ${total}` : ''}` };
+  }
+  if (play.kind === 'series') return { sub: title, main: `Season ${play.season}, Episode ${play.episode}`, chip: `S${play.season} · E${play.episode}` };
+  return { sub: [play.year, 'Movie'].filter(Boolean).join(' · '), main: title, chip: '' };
+}
+
 function enterWatching(play, { showQuality = false, backTarget, crumbTitle, kicker, title, quality, nav }) {
+  // A different title/episode: stop whatever is still playing for the last one.
+  api.playerStop().catch(() => {});
   pendingPlay = play;
   setQualitySelectorVisible(showQuality);
   setStreamOptionsVisible(!showQuality);
@@ -1783,11 +2134,12 @@ function enterWatching(play, { showQuality = false, backTarget, crumbTitle, kick
   if (showQuality) setSelectedQuality(quality || getLastQuality() || 'best');
 
   document.getElementById('play-btn').disabled = !showQuality;
-  setPlayerStatus(showQuality ? 'Ready to play — opens in mpv' : 'Loading sources...');
+  setPlayerStatus(showQuality ? 'Ready to play' : 'Loading sources...');
   setEpisodeNav(nav || null);
+  nowPlayingInfo = nowPlayingFor(play, title);
+  renderNowPlaying();
   applySettingsOpenState();
-  updateWatchMetaRow();
-  updateSettingsSummary();
+  updateWatchSummary();
 }
 
 // backOverride: { target, label } — see selectSeriesEpisodeToWatch's comment,
@@ -2006,11 +2358,7 @@ function renderWatchRecs(items, metaFor, onSelect) {
 async function loadWatchAnimeRecs(id) {
   try {
     const items = await api.getAnimeRecommendations(id);
-    renderWatchRecs(
-      items,
-      (item) => [item.episodes ? `${item.episodes} eps` : capitalize(item.status || ''), item.score ? `★ ${item.score}` : ''].filter(Boolean).join(' · '),
-      selectAnime
-    );
+    renderWatchRecs(items, (item) => animeSubParts(item, 'eps').join(' · '), selectAnime);
   } catch (e) {
     renderWatchRecs([], null, null);
   }
@@ -2019,7 +2367,7 @@ async function loadWatchAnimeRecs(id) {
 async function loadWatchMediaRecs(mediaType, tmdbId, onSelect) {
   try {
     const items = await api.getRecommendations(mediaType, tmdbId, getTmdbKey());
-    renderWatchRecs(items, (item) => [item.year, item.rating ? `★ ${item.rating.toFixed(1)}` : ''].filter(Boolean).join(' · '), onSelect);
+    renderWatchRecs(items, (item) => movieSubParts(item).join(' · '), onSelect);
   } catch (e) {
     renderWatchRecs([], null, null);
   }
@@ -2052,10 +2400,11 @@ function selectEpisode(anime, episodeNum, quality, episodeNumbers, backOverride)
   else renderWatchRecs([], null, null);
 }
 
-async function selectMovieToWatch(movie, resumeSeconds) {
+// backOverride: { target, label } — see selectSeriesEpisodeToWatch.
+async function selectMovieToWatch(movie, resumeSeconds, backOverride) {
   enterWatching(
     { kind: 'movie', title: movie.title, year: movie.year, tmdb_id: movie.tmdb_id, image_url: movie.image_url, resumeSeconds },
-    { backTarget: 'movie-details', crumbTitle: movie.title, title: movie.title }
+    { backTarget: backOverride?.target || 'movie-details', crumbTitle: backOverride?.label || movie.title, title: movie.title }
   );
   document.getElementById('watch-episodes').classList.add('hidden');
   renderWatchPosterCard({
@@ -2139,7 +2488,7 @@ async function startPlayback() {
   // play-btn is only disabled while sources are loading (see
   // loadStreamOptions) — reuse that same flag as a re-entrancy guard so a
   // fast double-click can't fire two watch_episode/play_stream calls (two
-  // mpv windows racing) while the first one is still awaiting.
+  // mpv sessions racing) while the first one is still awaiting.
   const playBtn = document.getElementById('play-btn');
   if (playBtn.disabled) return;
   playBtn.disabled = true;
@@ -2177,14 +2526,7 @@ async function startPlayback() {
         setPlayerStatus('No source selected');
         return;
       }
-      const windowTitle = pendingPlay.kind === 'movie'
-        ? pendingPlay.title
-        : `${pendingPlay.title} S${pendingPlay.season}E${pendingPlay.episode}`;
-      // Shared with saveContinueWatching below and threaded into the play calls
-      // so the eventual playback-progress event (see initPlaybackProgressEvents)
-      // can be matched back to this exact entry even if the user has since
-      // navigated elsewhere by the time mpv actually closes.
-      const watchId = pendingPlay.kind === 'movie' ? `movie:${pendingPlay.title}` : `series:${pendingPlay.title}`;
+      const { windowTitle, watchId, entry } = mediaPlayDetails(pendingPlay);
       setPlayerStatus('Starting playback...');
       // 4KHDHub's resource_link is a mirror page, not a direct video URL —
       // play_fourk_stream resolves the real link (and any headers it needs)
@@ -2215,8 +2557,6 @@ async function startPlayback() {
         setPlayerStatus(`${sourceLabel(option)} failed, trying ${sourceLabel(fallbackOption)}...`);
         setPlayerStatus(await playViaOption(fallbackOption));
       }
-      // id is kind-prefixed (unlike the bare-title anime id above) so a movie
-      // and an anime that happen to share a title don't overwrite each other.
       // saveContinueWatching replaces the whole entry, so without this a
       // fresh entry built here would wipe out any position/duration a prior
       // session already saved — and if mpv is later killed abruptly (or the
@@ -2232,21 +2572,7 @@ async function startPlayback() {
       const progress = keepProgress
         ? { positionSeconds: prevEntry.positionSeconds, durationSeconds: prevEntry.durationSeconds }
         : {};
-      saveContinueWatching(
-        pendingPlay.kind === 'movie'
-          ? { id: watchId, kind: 'movie', title: pendingPlay.title, year: pendingPlay.year, tmdb_id: pendingPlay.tmdb_id, image_url: pendingPlay.image_url, ...progress }
-          : {
-              id: watchId,
-              kind: 'series',
-              title: pendingPlay.title,
-              year: pendingPlay.year,
-              season: pendingPlay.season,
-              episode: pendingPlay.episode,
-              tmdb_id: pendingPlay.tmdb_id,
-              image_url: pendingPlay.image_url,
-              ...progress,
-            }
-      );
+      saveContinueWatching({ ...entry, ...progress });
     }
   } catch (e) {
     setPlayerStatus(`Error: ${e}`, { error: true });
@@ -2299,9 +2625,13 @@ async function renderPaletteResults(query) {
   }
 
   const tmdbKey = getTmdbKey();
+  // A failed source is kept as its error rather than an empty list: an
+  // AniList outage used to look exactly like "no anime by that name".
+  let animeError = null;
+  let mediaError = null;
   const [anime, media] = await Promise.all([
-    api.searchAnimeMeta(query).catch(() => []),
-    tmdbKey ? api.searchMovies(query, tmdbKey, 1).then((r) => r.results).catch(() => []) : [],
+    api.searchAnimeMeta(query).catch((e) => { animeError = e; return []; }),
+    tmdbKey ? api.searchMovies(query, tmdbKey, 1).then((r) => r.results).catch((e) => { mediaError = e; return []; }) : [],
   ]);
   // A search fires on every typing pause; a slower earlier one must not
   // overwrite the results of a newer one.
@@ -2322,7 +2652,9 @@ async function renderPaletteResults(query) {
       paletteOpeners.push(() => section.open(item));
     }
   }
-  if (!paletteOpeners.length) html += `<div class="dialog-empty">No matches for "${escapeAttr(query.trim())}"</div>`;
+  if (animeError) html += `<div class="dialog-empty">Anime search is unavailable right now — ${escapeAttr(String(animeError))}</div>`;
+  if (mediaError) html += `<div class="dialog-empty">Movie &amp; series search is unavailable right now — ${escapeAttr(String(mediaError))}</div>`;
+  if (!paletteOpeners.length && !animeError && !mediaError) html += `<div class="dialog-empty">No matches for "${escapeAttr(query.trim())}"</div>`;
   if (!tmdbKey) html += '<div class="dialog-empty">Add a free TMDB key on the About page to search movies &amp; series too.</div>';
   el.innerHTML = html;
 
@@ -2444,6 +2776,91 @@ function wireActionButton(btnId, statusId, loadingText, action, onSuccess) {
   });
 }
 
+// ---------- App updates ----------
+
+// Checked quietly a few seconds after launch (a failure — e.g. offline —
+// just means no banner) and on demand from Settings. "Later" hides the
+// banner for that version only. See updater.rs.
+const UPDATE_DISMISSED_KEY = 'trela_update_dismissed';
+let updateInstalling = false;
+
+function setAppUpdateStatus(text, { error = false } = {}) {
+  const status = document.getElementById('app-update-status');
+  status.textContent = text;
+  status.classList.toggle('error', error);
+}
+
+function offerUpdate(update) {
+  setAppUpdateStatus(`Trela ${update.version} is available (you have ${update.current_version}).`);
+  document.getElementById('install-update-btn').classList.remove('hidden');
+}
+
+async function installAppUpdate() {
+  if (updateInstalling) return;
+  updateInstalling = true;
+  const buttons = ['install-update-btn', 'update-banner-install', 'update-banner-later', 'check-update-btn'].map((id) => document.getElementById(id));
+  buttons.forEach((b) => { b.disabled = true; });
+  setAppUpdateStatus('Downloading update...');
+  document.getElementById('update-banner-message').textContent = 'Downloading...';
+  try {
+    await api.installUpdate(); // Trela closes and restarts from here on success
+  } catch (e) {
+    setAppUpdateStatus(String(e), { error: true });
+    document.getElementById('update-banner-message').textContent = String(e);
+    buttons.forEach((b) => { b.disabled = false; });
+    updateInstalling = false;
+  }
+}
+
+function initAppUpdates() {
+  api.getAppVersion().then((v) => {
+    document.getElementById('app-version').textContent = `v${v}`;
+  }).catch(() => {});
+
+  onEvent('update-progress', ({ downloaded, total }) => {
+    const text = total
+      ? `Downloading update... ${Math.floor((downloaded / total) * 100)}% (${formatBytes(downloaded)} of ${formatBytes(total)})`
+      : `Downloading update... ${formatBytes(downloaded)}`;
+    setAppUpdateStatus(text);
+    document.getElementById('update-banner-message').textContent = text.replace('Downloading update... ', 'Downloading ');
+  });
+
+  document.getElementById('check-update-btn').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    setAppUpdateStatus('Checking for updates...');
+    try {
+      const update = await api.checkForUpdate();
+      if (update) offerUpdate(update);
+      else setAppUpdateStatus("You're on the latest version.");
+    } catch (err) {
+      setAppUpdateStatus(String(err), { error: true });
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById('install-update-btn').addEventListener('click', installAppUpdate);
+  document.getElementById('update-banner-install').addEventListener('click', installAppUpdate);
+
+  const banner = document.getElementById('update-banner');
+  setTimeout(async () => {
+    try {
+      const update = await api.checkForUpdate();
+      if (!update) return;
+      offerUpdate(update);
+      if (localStorage.getItem(UPDATE_DISMISSED_KEY) === update.version) return;
+      document.getElementById('update-banner-message').textContent = `Trela ${update.version} is ready to install.`;
+      banner.classList.remove('hidden');
+      document.getElementById('update-banner-later').onclick = () => {
+        try { localStorage.setItem(UPDATE_DISMISSED_KEY, update.version); } catch { /* not essential */ }
+        banner.classList.add('hidden');
+      };
+    } catch {
+      /* offline, or nothing published yet: nothing to offer */
+    }
+  }, 4000);
+}
+
 function initAniCliUpdate() {
   // Best-effort: ani-cli isn't found until it's actually installed, so a
   // lookup failure here just leaves the version tag blank rather than
@@ -2481,14 +2898,11 @@ function initTmdbKey() {
     setTmdbKey(input.value);
     status.textContent = input.value.trim() ? 'Saved.' : 'Cleared.';
     // loadGenreRows has no retry button (unlike Trending/Spotlight) and its
-    // only caller (loadMoviesTab/loadSeriesTab) runs once per session — so a
-    // key entered after visiting Movies/Series would otherwise leave those
-    // genre rows permanently empty for the rest of the session. Re-running it
-    // here is idempotent (rebuilds its container from scratch either way).
-    if (input.value.trim()) {
-      loadGenreRows('movie', 'movie-genre-rows', 'movie-genre-filter', 'movie-year-filter', 'movie-search-results', selectMovie);
-      loadGenreRows('tv', 'series-genre-rows', 'series-genre-filter', 'series-year-filter', 'series-search-results', selectSeries);
-    }
+    // only caller (loadMediaTab) runs once per session — so a key entered
+    // after visiting Movies/Series would otherwise leave those genre rows
+    // permanently empty for the rest of the session. Re-running it here is
+    // idempotent (rebuilds its container from scratch either way).
+    if (input.value.trim()) Object.values(MEDIA_TABS).forEach(loadGenreRows);
   });
 }
 
@@ -2611,6 +3025,12 @@ const THEME_FAMILIES = {
     lightDark: false,
     swatch: '--sw-bg:#f6f4ec;--sw-surface:#ffffff;--sw-line:#000000;--sw-chip:#ffeb3b;--sw-chip-2:#ff5252',
   },
+  cyberpunk: {
+    label: 'Cyberpunk',
+    desc: 'Neon yellow on black. Notched corners, condensed type.',
+    lightDark: false,
+    swatch: '--sw-bg:#050608;--sw-surface:#13161c;--sw-line:rgba(174,211,224,0.3);--sw-chip:#fcee0a;--sw-chip-2:#22d8e2',
+  },
 };
 const DEFAULT_THEME_FAMILY = 'nocturne';
 
@@ -2702,13 +3122,7 @@ window.addEventListener('DOMContentLoaded', () => {
       selectAnime({ title: item.title });
     },
   });
-  slideshows.trendingMovies = createSlideshow(document.getElementById('trending-movies-track'), { onSelect: selectMovie });
-  slideshows.trendingSeries = createSlideshow(document.getElementById('trending-series-track'), { onSelect: selectSeries });
-
-  wireSearchInput('movie-search-btn', 'movie-search-input', () => searchMedia('movie', 'movie-search-input', 'movie-search-results', selectMovie));
-  wireSearchInput('series-search-btn', 'series-search-input', () => searchMedia('tv', 'series-search-input', 'series-search-results', selectSeries));
-  initMediaFilters('movie', 'movie-genre-filter', 'movie-year-filter', 'movie-search-input', 'movie-search-results', selectMovie);
-  initMediaFilters('tv', 'series-genre-filter', 'series-year-filter', 'series-search-input', 'series-search-results', selectSeries);
+  Object.values(MEDIA_TABS).forEach(initMediaTab);
 
   document.getElementById('play-btn').addEventListener('click', startPlayback);
   document.getElementById('download-btn').addEventListener('click', startDownloadAndPlay);
@@ -2718,6 +3132,7 @@ window.addEventListener('DOMContentLoaded', () => {
   initNav();
   initKeyboardActivation();
   initSlideNav();
+  initAppUpdates();
   initAniCliUpdate();
   initMovieboxTuiUpdate();
   initTmdbKey();
@@ -2732,15 +3147,13 @@ window.addEventListener('DOMContentLoaded', () => {
   initPlaybackMemory();
   initDownloadEvents();
   initPlaybackProgressEvents();
+  initEmbeddedPlayer();
   initDownloadsSettings();
   initBackup();
   initNotifications();
   startCountdownTicker();
-  renderContinueWatching();
-  renderMyList();
+  showView('home');
   renderNotifBadge();
-  loadHeroContent();
-  loadHomeSeasonal();
   checkNotifications();
   setInterval(checkNotifications, 30 * 60 * 1000);
 });

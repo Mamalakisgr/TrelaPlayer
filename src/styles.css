@@ -8,6 +8,7 @@
 @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap');
 @import url('https://fonts.googleapis.com/css2?family=Abril+Fatface&family=Merriweather:wght@400;700&display=swap');
 @import url('https://fonts.googleapis.com/css2?family=Archivo+Black&family=Archivo:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Rajdhani:wght@600;700&family=Saira:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap');
 
 :root {
   --color-bg: #161826;
@@ -472,6 +473,19 @@ img { display: block; max-width: 100%; }
 
 .update-status { margin-top: var(--space-4); padding: var(--space-3); border-radius: var(--radius-md); background: var(--color-surface); font-family: inherit; font-size: 0.85em; color: var(--color-subtle); white-space: pre-wrap; word-break: break-word; }
 .update-status:empty { display: none; }
+
+/* — "update available" banner (initAppUpdates) — */
+.update-banner {
+  position: fixed; right: var(--space-8); bottom: var(--space-8); z-index: 900;
+  display: flex; align-items: center; gap: var(--space-6); max-width: calc(100vw - 2 * var(--space-8));
+  padding: var(--space-4) var(--space-4) var(--space-4) var(--space-6);
+  background: var(--color-raise); color: var(--color-text);
+  border: 1px solid var(--color-divider); border-radius: var(--radius-lg); box-shadow: var(--shadow-lg);
+}
+.update-banner.hidden { display: none; }
+.update-banner-text { display: flex; flex-direction: column; min-width: 0; font-size: 13.5px; line-height: 1.4; }
+.update-banner-text span { color: var(--color-subtle); }
+.update-banner-actions { display: flex; gap: var(--space-3); flex: none; }
 .update-status.error { color: #ef4444; }
 
 .media-details { display: flex; gap: var(--space-6); flex-wrap: wrap; }
@@ -580,6 +594,155 @@ img { display: block; max-width: 100%; }
 .watch-player-meta .dot-sep { width: 3px; height: 3px; border-radius: 50%; background: var(--color-subtle); flex: none; }
 .watch-player-meta:empty { display: none; }
 .watch-player-nav { display: flex; gap: var(--space-3); flex: none; }
+
+/* — embedded video: embed.rs keeps mpv's native window lined up over
+   #watch-video, so nothing HTML can be drawn on top of it — the controls
+   sit under it, and open menus get a hole cut in the video. The playing
+   panel is always dark (it frames video), whatever the page theme. — */
+.watch-video { display: none; background: #000; }
+.player-controls { display: none; }
+/* the id outranks every theme's own .watch-player background/border */
+#watch-player.is-playing {
+  aspect-ratio: auto; justify-content: flex-start;
+  background: #000; border-color: #000; overflow: visible;
+}
+.watch-player.is-playing .watch-video { display: block; flex: none; width: 100%; aspect-ratio: 16 / 9; border-radius: var(--radius-lg) var(--radius-lg) 0 0; }
+.watch-player.is-playing .player-controls { display: block; }
+.watch-player.is-playing .watch-player-launch,
+.watch-player.is-playing .watch-player-glow,
+.watch-player.is-playing .watch-player-bar { display: none; }
+
+/* Fullscreen: video fills the screen; the control bar sits over its bottom
+   edge (embed.rs cuts that strip out of the native video while it shows)
+   and hides with the cursor after a few idle seconds (.pc-idle). */
+body.player-fullscreen { overflow: hidden; }
+body.player-fullscreen .watch-player.is-playing .watch-video {
+  position: fixed; inset: 0; z-index: 1000; width: auto; aspect-ratio: auto; border-radius: 0;
+}
+body.player-fullscreen .watch-player.is-playing .player-controls {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 1000; padding: 14px 28px 20px;
+}
+body.player-fullscreen.pc-idle .watch-player.is-playing .player-controls { visibility: hidden; }
+
+/* — control bar — */
+.player-controls {
+  --pc-fg: #fff;
+  --pc-muted: rgba(255, 255, 255, 0.6);
+  --pc-track: rgba(255, 255, 255, 0.2);
+  padding: 12px 20px 16px;
+  background: #000; color: var(--pc-fg);
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  font-family: var(--font-body);
+}
+
+.pc-time-row { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+.pc-time { font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: 0.01em; }
+.pc-time-dur { margin-left: auto; }
+.pc-chip {
+  padding: 2px 7px; border-radius: 4px; background: rgba(255, 255, 255, 0.14);
+  font-size: 11px; font-weight: 700; letter-spacing: 0.04em; white-space: nowrap;
+}
+.pc-chip.hidden, .pc-buffering.hidden { display: none; }
+.pc-buffering { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--pc-muted); }
+.pc-spinner {
+  width: 11px; height: 11px; border-radius: 50%; border: 2px solid var(--pc-track);
+  border-top-color: var(--pc-fg); animation: pc-spin 0.8s linear infinite;
+}
+@keyframes pc-spin { to { transform: rotate(360deg); } }
+
+.pc-seek { position: relative; height: 18px; display: flex; align-items: center; cursor: pointer; }
+.pc-seek-track {
+  position: absolute; left: 0; right: 0; top: 50%; height: 3px; transform: translateY(-50%);
+  border-radius: 999px; background: var(--pc-track); overflow: hidden; transition: height 0.12s;
+}
+.pc-seek:hover .pc-seek-track { height: 5px; }
+.pc-seek-buffered, .pc-seek-played { position: absolute; left: 0; top: 0; bottom: 0; width: 0; }
+.pc-seek-buffered { background: rgba(255, 255, 255, 0.32); }
+.pc-seek-played { background: var(--color-accent); }
+.pc-chapters { position: absolute; inset: 0; pointer-events: none; }
+.pc-chapter-gap { position: absolute; top: 0; bottom: 0; width: 3px; margin-left: -1.5px; background: #000; }
+.pc-seek-input {
+  position: relative; width: 100%; height: 18px; margin: 0; background: transparent; cursor: pointer;
+  -webkit-appearance: none; appearance: none;
+}
+.pc-seek-input:disabled { cursor: default; }
+.pc-seek-input::-webkit-slider-runnable-track { background: transparent; height: 18px; }
+.pc-seek-input::-webkit-slider-thumb {
+  -webkit-appearance: none; width: 13px; height: 13px; margin-top: 2.5px; border-radius: 50%;
+  background: #fff; transform: scale(0); transition: transform 0.12s;
+}
+.pc-seek:hover .pc-seek-input:not(:disabled)::-webkit-slider-thumb,
+.pc-seek-input:focus-visible::-webkit-slider-thumb { transform: scale(1); }
+.pc-seek-tip {
+  position: absolute; bottom: 100%; transform: translateX(-50%); margin-bottom: 6px; pointer-events: none;
+  padding: 3px 8px; border-radius: 4px; background: #fff; color: #000;
+  font-size: 11.5px; font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+
+.pc-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; }
+.pc-group { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.pc-group-end { flex: none; gap: 10px; }
+.pc-btn {
+  display: inline-flex; align-items: center; justify-content: center; width: 44px; height: 44px; flex: none;
+  padding: 0; border: 0; background: transparent; color: var(--pc-fg); cursor: pointer;
+  border-radius: 8px; transition: color 0.12s, transform 0.12s, opacity 0.12s;
+}
+.pc-btn.hidden { display: none; }
+.pc-btn svg { width: 30px; height: 30px; }
+.pc-btn:hover { color: var(--color-accent); }
+.pc-btn:active { transform: scale(0.92); }
+.pc-btn:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.pc-btn-sm { width: 34px; }
+.pc-btn-sm svg { width: 22px; height: 22px; }
+.pc-btn-play svg { width: 36px; height: 36px; }
+.pc-btn.is-active { color: var(--color-accent); }
+.pc-btn.is-open { color: var(--color-accent); }
+
+/* volume slider slides out on hover/focus */
+.pc-volume { display: flex; align-items: center; }
+.pc-volume-input {
+  --fill: 100%;
+  width: 0; opacity: 0; height: 4px; margin: 0; border-radius: 999px; cursor: pointer;
+  -webkit-appearance: none; appearance: none;
+  background: linear-gradient(to right, #fff var(--fill), var(--pc-track) var(--fill));
+  transition: width 0.18s, opacity 0.18s, margin 0.18s;
+}
+.pc-volume:hover .pc-volume-input, .pc-volume-input:focus-visible { width: 84px; opacity: 1; margin: 0 8px 0 2px; }
+.pc-volume-input::-webkit-slider-thumb { -webkit-appearance: none; width: 12px; height: 12px; border-radius: 50%; background: #fff; }
+
+.pc-title { display: flex; flex-direction: column; min-width: 0; margin-left: 18px; line-height: 1.3; }
+.pc-title-sub { font-size: 12.5px; color: var(--pc-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pc-title-main { font-size: 15px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pc-title-sub:empty { display: none; }
+
+/* pop-up menus */
+.pc-menu-anchor { position: relative; display: flex; }
+.pc-menu-anchor.hidden { display: none; }
+.pc-menu {
+  position: absolute; right: 0; bottom: calc(100% + 12px); z-index: 1001;
+  min-width: 200px; max-width: 300px; max-height: 320px; overflow-y: auto;
+  padding: 6px; border-radius: 10px; background: #161616; border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
+}
+.pc-menu.hidden { display: none; }
+.pc-menu-heading { padding: 8px 10px 6px; font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--pc-muted); }
+.pc-menu-item {
+  display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 10px;
+  border: 0; border-radius: 6px; background: transparent; color: var(--pc-fg);
+  font-family: inherit; font-size: 14px; text-align: left; cursor: pointer;
+}
+.pc-menu-item:hover, .pc-menu-item:focus-visible { background: rgba(255, 255, 255, 0.1); outline: none; }
+.pc-menu-item.is-selected { font-weight: 700; }
+.pc-menu-check { width: 16px; height: 16px; flex: none; color: var(--color-accent); visibility: hidden; }
+.pc-menu-check svg { width: 16px; height: 16px; stroke-width: 2.6; }
+.pc-menu-item.is-selected .pc-menu-check { visibility: visible; }
+.pc-menu-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-menu-empty { padding: 9px 10px; font-size: 13px; color: var(--pc-muted); }
+
+@media (max-width: 760px) {
+  .pc-title { display: none; }
+  .pc-group-end { gap: 2px; }
+}
 .watch-nav-btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   min-height: 40px; padding: 0 14px; border-radius: var(--radius-md); border: 1px solid var(--color-divider);
@@ -1231,7 +1394,7 @@ footer.footer { flex: 0 0 auto; height: 46px; display: flex; align-items: center
 :root[data-theme="terminal"] .stream-dropdown,
 :root[data-theme="terminal"] .see-all-card,
 :root[data-theme="terminal"] .poster-card .poster-image-wrap,
-:root[data-theme="terminal"] .media-details img { border: 1px solid var(--term-line); }
+:root[data-theme="terminal"] .media-details img { border: 1px solid var(--term-line); box-shadow: 0 0 30px rgba(57, 255, 20, 0.1); }
 :root[data-theme="terminal"] .poster-card:hover .poster-image-wrap,
 :root[data-theme="terminal"] .poster-card:focus-within .poster-image-wrap,
 :root[data-theme="terminal"] .watch-ep-card:hover,
@@ -1239,7 +1402,6 @@ footer.footer { flex: 0 0 auto; height: 46px; display: flex; align-items: center
 :root[data-theme="terminal"] .poster-card:hover .see-all-card {
   border-color: var(--term-glow); box-shadow: var(--shadow-hover);
 }
-:root[data-theme="terminal"] .media-details img { box-shadow: 0 0 30px rgba(57, 255, 20, 0.1); }
 
 :root[data-theme="terminal"] .poster-score,
 :root[data-theme="terminal"] .poster-countdown,
@@ -1675,6 +1837,224 @@ footer.footer { flex: 0 0 auto; height: 46px; display: flex; align-items: center
 :root[data-theme="neubrutalist"] .theme-option[aria-pressed="true"] { box-shadow: 4px 4px 0 var(--nb-blue); }
 :root[data-theme="neubrutalist"] .theme-option-name { font-family: var(--font-heading); text-transform: uppercase; font-size: 12px; }
 :root[data-theme="neubrutalist"] .theme-option-meta { border-top: 3px solid var(--nb-ink); }
+
+/* ---------------------------------------------------------------------
+   Theme: Cyberpunk
+   ---------------------------------------------------------------------
+   Neon yellow on near-black, cyan as the second signal. Selected via
+   <html data-theme="cyberpunk">, dark-only like Terminal.
+
+   Type stacks, muted greys, the cyan and the notched-corner shape are
+   adapted from open77_uikit's tokens (Open2077/open77-resources, MIT
+   License); the yellow-on-black palette is this theme's own.
+
+   clip-path cuts off anything drawn outside the shape, which sets three
+   rules here: the notch sits bottom-right because the top-right corner
+   holds poster badges and the remove button; glow on a clipped element
+   comes from filter: drop-shadow on its unclipped parent, since box-shadow
+   would be clipped away; and a clipped button's focus ring is inset, since
+   an outline would be too.
+   --------------------------------------------------------------------- */
+
+:root[data-theme="cyberpunk"] {
+  --cp-ink: #050608;
+  --cp-yellow: #fcee0a;
+  --cp-cyan: #22d8e2;
+  --cp-line: rgba(174, 211, 224, 0.19);
+  --cp-notch: 12px;
+  --cp-notch-clip: polygon(0 0, 100% 0, 100% calc(100% - var(--cp-notch)), calc(100% - var(--cp-notch)) 100%, 0 100%);
+
+  --color-bg: var(--cp-ink);
+  --color-surface: #0c0e12;
+  --color-raise: #13161c;
+  --color-text: #f2f6f8;
+  --color-accent: var(--cp-yellow);
+  --color-accent-2: var(--cp-cyan);
+  --color-accent-100: #fffbc2;
+  --color-accent-400: #fff566;
+  --color-accent-700: #c9bd08;
+  --color-accent-800: #2e2b05;
+  --color-divider: var(--cp-line);
+
+  --color-muted: #8d99a8;
+  --color-subtle: #8d99a8;
+
+  --poster-gradient: linear-gradient(150deg, #181b22, #0a0c10 60%, #12151b);
+
+  /* Skeleton shimmer only — the rest of the neutral ramp has no reader. */
+  --color-neutral-700: #1f232b;
+  --color-neutral-800: #14171d;
+
+  --font-heading: "Rajdhani", "Bahnschrift", "Arial Narrow", sans-serif;
+  --font-heading-weight: 700;
+  --font-body: "Saira", "Bahnschrift", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
+
+  --radius-sm: 0;
+  --radius-md: 0;
+  --radius-lg: 0;
+
+  --shadow-sm: 0 0 0 1px var(--cp-line);
+  --shadow-md: 0 0 0 1px var(--cp-line), 0 8px 28px rgba(0, 0, 0, 0.55);
+  --shadow-lg: 0 0 0 1px var(--cp-yellow), 0 8px 28px rgba(0, 0, 0, 0.55);
+  --shadow-hover: 0 0 0 1px var(--cp-yellow), 0 0 22px rgba(252, 238, 10, 0.2);
+}
+
+/* Same reasoning as the Y2K block: hardcoded radii no token reaches. */
+:root[data-theme="cyberpunk"] * { border-radius: 0 !important; }
+
+:root[data-theme="cyberpunk"] h1, :root[data-theme="cyberpunk"] h2,
+:root[data-theme="cyberpunk"] h3, :root[data-theme="cyberpunk"] h4,
+:root[data-theme="cyberpunk"] h5, :root[data-theme="cyberpunk"] h6,
+:root[data-theme="cyberpunk"] .page-title,
+:root[data-theme="cyberpunk"] .section-heading,
+:root[data-theme="cyberpunk"] .card-title {
+  text-transform: uppercase; letter-spacing: 0.04em;
+}
+:root[data-theme="cyberpunk"] .page-title { font-family: var(--font-heading); font-size: 36px; }
+:root[data-theme="cyberpunk"] .section-heading,
+:root[data-theme="cyberpunk"] .sidebar-heading { font-family: var(--font-heading); font-size: 16px; font-weight: 700; letter-spacing: 0.12em; color: var(--color-text); }
+:root[data-theme="cyberpunk"] .section-heading::before,
+:root[data-theme="cyberpunk"] .sidebar-heading::before,
+:root[data-theme="cyberpunk"] .card-title::before {
+  content: '// '; color: var(--cp-yellow);
+}
+
+/* Notched: only borderless shapes. Anything with a 1px border (cards, inputs,
+   dialogs, episode cards) stays square, since a clip slices the border open at
+   the cut corner. */
+:root[data-theme="cyberpunk"] .poster-card .poster-image-wrap,
+:root[data-theme="cyberpunk"] .btn:not(.btn-icon):not(.btn-ghost) { clip-path: var(--cp-notch-clip); }
+:root[data-theme="cyberpunk"] .hero { --cp-notch: 24px; clip-path: var(--cp-notch-clip); }
+:root[data-theme="cyberpunk"] .btn:not(.btn-icon):not(.btn-ghost) { --cp-notch: 8px; }
+
+:root[data-theme="cyberpunk"] .poster-card:hover,
+:root[data-theme="cyberpunk"] .poster-card:focus-within { filter: drop-shadow(0 0 7px rgba(252, 238, 10, 0.55)); }
+:root[data-theme="cyberpunk"] .watch-ep-card:hover .watch-ep-title { color: var(--cp-yellow); }
+:root[data-theme="cyberpunk"] .poster-card:focus-visible { filter: drop-shadow(0 0 1px var(--cp-yellow)) drop-shadow(0 0 3px var(--cp-yellow)); }
+
+:root[data-theme="cyberpunk"] .btn {
+  font-family: var(--font-heading); font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em;
+}
+:root[data-theme="cyberpunk"] .btn:not(.btn-icon):not(.btn-ghost):focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--cp-cyan); }
+:root[data-theme="cyberpunk"] .btn-primary {
+  background: var(--cp-yellow); border-color: var(--cp-yellow); color: var(--cp-ink);
+}
+:root[data-theme="cyberpunk"] .btn-primary:hover { background: var(--cp-cyan); border-color: var(--cp-cyan); color: var(--cp-ink); }
+:root[data-theme="cyberpunk"] .btn-primary:active { background: #fff; border-color: #fff; color: var(--cp-ink); }
+:root[data-theme="cyberpunk"] .btn-primary:focus-visible { box-shadow: inset 0 0 0 2px var(--cp-ink); }
+:root[data-theme="cyberpunk"] .btn-secondary { background: rgba(252, 238, 10, 0.14); border-color: transparent; color: var(--cp-yellow); }
+:root[data-theme="cyberpunk"] .btn-secondary:hover { background: rgba(252, 238, 10, 0.26); border-color: transparent; color: var(--cp-yellow); }
+:root[data-theme="cyberpunk"] .btn-ghost { color: var(--cp-cyan); }
+:root[data-theme="cyberpunk"] .btn-ghost:hover { background: rgba(34, 216, 226, 0.12); }
+
+:root[data-theme="cyberpunk"] .retry-btn,
+:root[data-theme="cyberpunk"] .watch-nav-btn,
+:root[data-theme="cyberpunk"] .slide-nav,
+:root[data-theme="cyberpunk"] .episode-btn,
+:root[data-theme="cyberpunk"] .season-btn { border: 1px solid var(--cp-line); }
+:root[data-theme="cyberpunk"] .retry-btn:hover,
+:root[data-theme="cyberpunk"] .watch-nav-btn:hover:not(:disabled),
+:root[data-theme="cyberpunk"] .slide-nav:hover,
+:root[data-theme="cyberpunk"] .episode-btn:hover,
+:root[data-theme="cyberpunk"] .season-btn:hover { border-color: var(--cp-yellow); color: var(--cp-yellow); }
+:root[data-theme="cyberpunk"] .episode-btn.active,
+:root[data-theme="cyberpunk"] .season-btn.active,
+:root[data-theme="cyberpunk"] .watch-season-pill.active,
+:root[data-theme="cyberpunk"] .seg-opt:has(input:checked) {
+  background: var(--cp-yellow); border-color: var(--cp-yellow); color: var(--cp-ink);
+}
+
+:root[data-theme="cyberpunk"] .input,
+:root[data-theme="cyberpunk"] .seg,
+:root[data-theme="cyberpunk"] .search-trigger {
+  background: var(--color-surface); border: 1px solid var(--cp-line); color: var(--color-text);
+}
+:root[data-theme="cyberpunk"] .input:focus-visible { border-color: var(--cp-yellow); }
+
+:root[data-theme="cyberpunk"] .nav {
+  background: #08090c; border-bottom: 1px solid var(--cp-line); backdrop-filter: none;
+}
+:root[data-theme="cyberpunk"] .nav-item { font-family: var(--font-heading); font-weight: 600; font-size: 15px; text-transform: uppercase; letter-spacing: 0.1em; }
+:root[data-theme="cyberpunk"] .nav-item.active { color: var(--cp-yellow); }
+:root[data-theme="cyberpunk"] .nav .btn-icon:hover { background: rgba(252, 238, 10, 0.12); color: var(--cp-yellow); }
+:root[data-theme="cyberpunk"] .notif-badge { background: var(--cp-yellow); color: var(--cp-ink); }
+/* A <button> with no base reset, so it would otherwise keep the UA's white box. */
+:root[data-theme="cyberpunk"] .nav-brand {
+  background: none; border: 0; padding: 0; color: var(--color-text); cursor: pointer;
+  font-family: var(--font-heading); font-weight: 700; font-size: 18px; text-transform: uppercase; letter-spacing: 0.14em;
+}
+:root[data-theme="cyberpunk"] .nav-brand-dot { width: 10px; height: 10px; box-shadow: 0 0 10px rgba(252, 238, 10, 0.7); }
+
+:root[data-theme="cyberpunk"] .hero-backdrop { filter: brightness(0.6) contrast(1.05); }
+:root[data-theme="cyberpunk"] .hero-content .tag,
+:root[data-theme="cyberpunk"] .watch-kicker-row { color: var(--cp-yellow); letter-spacing: 0.18em; }
+:root[data-theme="cyberpunk"] .hero-content .tag::before,
+:root[data-theme="cyberpunk"] .watch-kicker-bar { background: var(--cp-yellow); }
+
+/* The kit's 3px rule, as the panels' one accent. */
+:root[data-theme="cyberpunk"] .card,
+:root[data-theme="cyberpunk"] .watch-settings,
+:root[data-theme="cyberpunk"] .watch-poster-card {
+  background: var(--color-surface); border: 1px solid var(--cp-line); box-shadow: inset 3px 0 0 var(--cp-yellow);
+}
+:root[data-theme="cyberpunk"] .watch-rec-row,
+:root[data-theme="cyberpunk"] .stream-dropdown { border: 1px solid var(--cp-line); }
+:root[data-theme="cyberpunk"] .watch-rec-row:hover { border-color: var(--cp-yellow); }
+:root[data-theme="cyberpunk"] .see-all-card { background: var(--color-raise); }
+:root[data-theme="cyberpunk"] .media-details { margin-bottom: var(--space-8); }
+:root[data-theme="cyberpunk"] .media-details img { border: 1px solid var(--cp-line); }
+
+:root[data-theme="cyberpunk"] .poster-card .poster-score,
+:root[data-theme="cyberpunk"] .poster-card .poster-countdown,
+:root[data-theme="cyberpunk"] .watch-ep-badge,
+:root[data-theme="cyberpunk"] .watch-rating-chip {
+  background: rgba(5, 6, 8, 0.86); border: 1px solid var(--cp-line); backdrop-filter: none;
+}
+:root[data-theme="cyberpunk"] .poster-card .poster-countdown { color: var(--cp-cyan); }
+:root[data-theme="cyberpunk"] .tag-accent,
+:root[data-theme="cyberpunk"] .tag-outline { background: transparent; border: 1px solid rgba(34, 216, 226, 0.45); color: var(--cp-cyan); }
+:root[data-theme="cyberpunk"] .settings-section { border-bottom: 1px solid var(--cp-line); }
+:root[data-theme="cyberpunk"] .trending-rank { color: var(--cp-yellow); font-family: var(--font-heading); font-weight: 700; }
+:root[data-theme="cyberpunk"] .trending-item:hover { color: var(--cp-yellow); }
+
+:root[data-theme="cyberpunk"] .download-progress-bar,
+:root[data-theme="cyberpunk"] .continue-progress,
+:root[data-theme="cyberpunk"] .watch-ep-progress-track { background: #000; }
+:root[data-theme="cyberpunk"] .download-progress-fill,
+:root[data-theme="cyberpunk"] .continue-progress-fill,
+:root[data-theme="cyberpunk"] .watch-ep-progress-fill { background: var(--cp-yellow); }
+
+:root[data-theme="cyberpunk"] .watch-player {
+  background: radial-gradient(120% 100% at 50% 40%, #14161b, var(--cp-ink) 70%);
+  border: 1px solid var(--cp-line);
+}
+:root[data-theme="cyberpunk"] .watch-player-glow {
+  background: radial-gradient(60% 60% at 50% 42%, rgba(252, 238, 10, 0.08), transparent 70%);
+}
+:root[data-theme="cyberpunk"] .watch-player-bar { background: linear-gradient(0deg, rgba(5, 6, 8, 0.94) 6%, transparent 90%); }
+:root[data-theme="cyberpunk"] .player-play-circle { border: 1px solid var(--cp-yellow); color: var(--cp-yellow); }
+:root[data-theme="cyberpunk"] .watch-status-dot { background: var(--cp-cyan); box-shadow: 0 0 8px var(--cp-cyan); }
+:root[data-theme="cyberpunk"] .update-status { background: var(--color-surface); border: 1px solid var(--cp-line); }
+
+:root[data-theme="cyberpunk"] .dialog-backdrop { background: rgba(3, 4, 6, 0.72); }
+:root[data-theme="cyberpunk"] .dialog { border: 1px solid var(--cp-yellow); }
+:root[data-theme="cyberpunk"] .dialog input {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 256 256' fill='%23fcee0a'%3E%3Cpath d='M229.66,218.34l-50.07-50.06a88.11,88.11,0,1,0-11.31,11.31l50.06,50.07a8,8,0,0,0,11.32-11.32ZM40,112a72,72,0,1,1,72,72A72.08,72.08,0,0,1,40,112Z'%3E%3C/path%3E%3C/svg%3E");
+}
+:root[data-theme="cyberpunk"] .dialog-section-label { color: var(--cp-yellow); }
+:root[data-theme="cyberpunk"] .dialog-item:hover,
+:root[data-theme="cyberpunk"] .dialog-item.is-active,
+:root[data-theme="cyberpunk"] .notif-item:hover { background: rgba(252, 238, 10, 0.1); }
+
+:root[data-theme="cyberpunk"] ::-webkit-scrollbar-thumb,
+:root[data-theme="cyberpunk"] .content::-webkit-scrollbar-thumb,
+:root[data-theme="cyberpunk"] .season-buttons::-webkit-scrollbar-thumb { background: rgba(174, 211, 224, 0.25); }
+:root[data-theme="cyberpunk"] ::-webkit-scrollbar-thumb:hover { background: var(--cp-yellow); }
+:root[data-theme="cyberpunk"] ::selection { background: var(--cp-yellow); color: var(--cp-ink); }
+
+:root[data-theme="cyberpunk"] .theme-option { border-color: var(--cp-line); }
+:root[data-theme="cyberpunk"] .theme-option-name { font-family: var(--font-heading); font-size: 15px; text-transform: uppercase; letter-spacing: 0.06em; }
 
 /* ---------------------------------------------------------------------
    Appearance picker (About page) — theme-agnostic. Each swatch paints

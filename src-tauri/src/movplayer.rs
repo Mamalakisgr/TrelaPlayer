@@ -1,10 +1,12 @@
 use crate::models::{
     DownloadCompleteEvent, DownloadErrorEvent, DownloadProgressEvent, DownloadsInfo, LanguageOption, MovieSubject,
-    StreamOption, SubtitleOption,
+    StreamOption,
 };
 use moviebox_tui::download::{download, safe_file_stem, DownloadOutcome};
 use moviebox_tui::providers::moviebox::adapt::{is_deprecation_notice_url, moviebox_play_info_json_to_releases};
 use moviebox_tui::providers::moviebox::client::MovieBoxClient;
+use std::collections::HashSet;
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
@@ -46,32 +48,51 @@ fn extract_subjects(search_json: &serde_json::Value) -> Vec<serde_json::Value> {
         .collect()
 }
 
-// MovieBox subjects carry their own `releaseDate` (e.g. "1994-11-19") — a
-// much stronger disambiguator than title text alone when a title is indexed
-// more than once for genuinely different shows (e.g. more than one cartoon
-// titled plainly "Spider-Man" from different decades).
-fn subject_year(s: &serde_json::Value) -> Option<i32> {
-    s["releaseDate"].as_str()?.split('-').next()?.parse().ok()
+// Both providers carry a year on their own listings — MovieBox a full
+// `releaseDate` ("1994-11-19"), 4KHDHub a plain "1994" — and it's a much
+// stronger disambiguator than title text alone when a title is indexed more
+// than once for genuinely different shows (e.g. more than one cartoon titled
+// plainly "Spider-Man" from different decades).
+pub(crate) fn parse_year(date: &str) -> Option<i32> {
+    date.split('-').next()?.parse().ok()
 }
 
-// Lower is better. Year is checked first since an exact title match is
+// +-1 tolerance covers TMDB and the provider disagreeing on which regional
+// release or air date counts as "the" year.
+pub(crate) fn year_close(expected: u32, actual: i32) -> bool {
+    (actual - expected as i32).abs() <= 1
+}
+
+// Lower is better: 0 a year match, 1 unknown on either side, 2 a confident
+// mismatch. Ranked ahead of title exactness, since an exact title match is
 // common across unrelated shows sharing a name, while a year mismatch (when
-// both sides actually know a year) is a strong signal of the wrong show
-// entirely. +-1 tolerance covers TMDB/MovieBox disagreeing on which regional
-// release or air date counts as "the" year. Title exactness is the
-// secondary tiebreaker, same as before this used year at all.
-fn rank_subject(s: &serde_json::Value, title: &str, expected_year: Option<u32>) -> (u8, u8) {
-    let year_rank = match (expected_year, subject_year(s)) {
-        (Some(e), Some(a)) if (a - e as i32).abs() <= 1 => 0,
+// both sides actually know a year) is a strong signal of the wrong show.
+pub(crate) fn year_rank(expected: Option<u32>, actual: Option<i32>) -> u8 {
+    match (expected, actual) {
+        (Some(e), Some(a)) if year_close(e, a) => 0,
         (Some(_), Some(_)) => 2,
         _ => 1,
-    };
+    }
+}
+
+// "1080p" -> 1080. 0 when missing/unparseable, an honestly-unknown bucket
+// rather than a plausible-looking wrong resolution.
+pub(crate) fn quality_resolution(quality: Option<&str>) -> u64 {
+    quality.and_then(|q| q.trim_end_matches('p').parse().ok()).unwrap_or(0)
+}
+
+fn subject_year(s: &serde_json::Value) -> Option<i32> {
+    parse_year(s["releaseDate"].as_str()?)
+}
+
+// Title exactness is the secondary tiebreaker, bracketed dubs ("[Hindi]") last.
+fn rank_subject(s: &serde_json::Value, title: &str, expected_year: Option<u32>) -> (u8, u8) {
     let title_rank = match s["title"].as_str() {
         Some(t) if t == title => 0,
         Some(t) if !t.contains('[') => 1,
         _ => 2,
     };
-    (year_rank, title_rank)
+    (year_rank(expected_year, subject_year(s)), title_rank)
 }
 
 fn best_subject_id(subjects: &[serde_json::Value], title: &str, expected_year: Option<u32>) -> Option<String> {
@@ -82,34 +103,72 @@ fn best_subject_id(subjects: &[serde_json::Value], title: &str, expected_year: O
         .map(|s| s.to_string())
 }
 
-// A bare-title search only returns MovieBox's own single page of "most
-// relevant" results by its own ranking, which can bury — or simply omit —
-// the right listing when a title has been reused across multiple decades of
-// unrelated shows. E.g. searching plain "Spider-Man" doesn't surface the
-// 1994 animated series' listing anywhere in its own top results at all, but
-// a year-qualified query ("Spider-Man 1994") returns it as the very first
-// result. So when a year is known and the plain-title search doesn't
-// already contain a year-matching candidate, this re-queries with the year
-// appended and pools both result sets (deduped by subjectId) before ranking.
-async fn search_candidates(client: &MovieBoxClient, title: &str, expected_year: Option<u32>) -> Result<Vec<serde_json::Value>, String> {
-    let search = client.search(title, 1).await.map_err(|e| format!("Search failed: {:?}", e))?;
-    let mut subjects = extract_subjects(&search);
-
+// A bare-title search only returns the provider's own single page of "most
+// relevant" results, which can bury — or simply omit — the right listing
+// when a title has been reused across multiple decades of unrelated shows.
+// E.g. searching plain "Spider-Man" on MovieBox doesn't surface the 1994
+// animated series anywhere in its top results, but "Spider-Man 1994" returns
+// it first. So when a year is known and the plain search has no
+// year-matching candidate, this re-queries with the year appended and pools
+// both result sets (deduped by id) before ranking. Shared with fourkhdhub.rs.
+pub(crate) async fn search_with_year_retry<T, Fut>(
+    title: &str,
+    expected_year: Option<u32>,
+    search: impl Fn(String) -> Fut,
+    id_of: impl Fn(&T) -> Option<String>,
+    year_of: impl Fn(&T) -> Option<i32>,
+) -> Result<Vec<T>, String>
+where
+    Fut: Future<Output = Result<Vec<T>, String>>,
+{
+    let mut items = search(title.to_string()).await?;
     if let Some(year) = expected_year {
-        let has_year_match = subjects.iter().any(|s| matches!(subject_year(s), Some(a) if (a - year as i32).abs() <= 1));
-        if !has_year_match {
-            let year_query = format!("{} {}", title, year);
-            if let Ok(more_search) = client.search(&year_query, 1).await {
-                let mut seen: std::collections::HashSet<String> =
-                    subjects.iter().filter_map(|s| s["subjectId"].as_str().map(str::to_string)).collect();
-                subjects.extend(
-                    extract_subjects(&more_search).into_iter().filter(|s| s["subjectId"].as_str().is_some_and(|id| seen.insert(id.to_string()))),
-                );
+        if !items.iter().any(|i| year_of(i).is_some_and(|a| year_close(year, a))) {
+            if let Ok(more) = search(format!("{title} {year}")).await {
+                let mut seen: HashSet<String> = items.iter().filter_map(&id_of).collect();
+                items.extend(more.into_iter().filter(|i| id_of(i).is_some_and(|id| seen.insert(id))));
             }
         }
     }
+    Ok(items)
+}
 
-    Ok(subjects)
+// Tries the top-ranked candidates in order until one actually has resources
+// for the request; failing that, the first one that answered at all. Shared
+// with fourkhdhub.rs.
+pub(crate) async fn first_with_resources<R, Fut>(
+    ids: impl IntoIterator<Item = String>,
+    fetch: impl Fn(String) -> Fut,
+) -> Option<(String, Vec<R>)>
+where
+    Fut: Future<Output = Result<Vec<R>, String>>,
+{
+    let mut fallback = None;
+    for id in ids.into_iter().take(8) {
+        let Ok(items) = fetch(id.clone()).await else { continue };
+        if !items.is_empty() {
+            return Some((id, items));
+        }
+        fallback.get_or_insert((id, items));
+    }
+    fallback
+}
+
+async fn search_candidates(client: &MovieBoxClient, title: &str, expected_year: Option<u32>) -> Result<Vec<serde_json::Value>, String> {
+    search_with_year_retry(
+        title,
+        expected_year,
+        |query| async move {
+            client.search(&query, 1).await.map(|json| extract_subjects(&json)).map_err(|e| format!("Search failed: {:?}", e))
+        },
+        |s| s["subjectId"].as_str().map(str::to_string),
+        subject_year,
+    )
+    .await
+}
+
+fn is_episode(item: &serde_json::Value, season: usize, episode: usize) -> bool {
+    item["se"].as_u64() == Some(season as u64) && item["ep"].as_u64() == Some(episode as u64)
 }
 
 async fn find_subject_id(client: &MovieBoxClient, title: &str, expected_year: Option<u32>) -> Result<String, String> {
@@ -189,9 +248,7 @@ async fn fetch_episode_resources(
                     // reason this pages unfiltered and matches client-side.
                     let Ok((page_items, pager)) = client.fetch_resource_page(&subject_id, 0, 0, resolution, page).await else { break };
                     let has_more = pager["hasMore"].as_bool().unwrap_or(false);
-                    let found_this_page = page_items
-                        .iter()
-                        .any(|item| item["se"].as_u64() == Some(season as u64) && item["ep"].as_u64() == Some(episode as u64));
+                    let found_this_page = page_items.iter().any(|item| is_episode(item, season, episode));
                     items.extend(page_items);
                     if found_this_page {
                         found_any = true;
@@ -212,10 +269,10 @@ async fn fetch_episode_resources(
         items.extend(task.await.unwrap_or_default());
     }
 
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     Ok(items
         .into_iter()
-        .filter(|item| item["se"].as_u64() == Some(season as u64) && item["ep"].as_u64() == Some(episode as u64))
+        .filter(|item| is_episode(item, season, episode))
         .filter(|item| seen.insert(item["resourceId"].as_str().unwrap_or_default().to_string()))
         .collect())
 }
@@ -251,19 +308,12 @@ async fn find_playable_subject(
 
     subjects.sort_by_key(|s| rank_subject(s, title, expected_year));
 
-    let mut fallback: Option<(String, Vec<serde_json::Value>)> = None;
-    for subject in subjects.iter().take(8) {
-        let Some(subject_id) = subject["subjectId"].as_str() else { continue };
-        let Ok(items) = fetch_episode_resources(client, subject_id, season, episode).await else { continue };
-        if !items.is_empty() {
-            return Ok((subject_id.to_string(), items));
-        }
-        if fallback.is_none() {
-            fallback = Some((subject_id.to_string(), items));
-        }
-    }
-
-    fallback.ok_or_else(|| format!("No results found for \"{}\"", title))
+    // Collected: a lazy closure-backed iterator held across the awaits below
+    // trips rustc's async Send check ("FnOnce is not general enough").
+    let ids: Vec<String> = subjects.iter().filter_map(|s| s["subjectId"].as_str().map(str::to_string)).collect();
+    first_with_resources(ids, |id| async move { fetch_episode_resources(client, &id, season, episode).await })
+        .await
+        .ok_or_else(|| format!("No results found for \"{}\"", title))
 }
 
 // MovieBox models each dub as its own subject (its own subjectId, own
@@ -279,7 +329,7 @@ pub async fn get_movie_subject(title: String, year: Option<u32>) -> Result<Movie
         .await
         .map_err(|e| format!("Failed to fetch details: {:?}", e))?;
 
-    let dubs = details["dubs"].as_array().cloned().unwrap_or_default();
+    let dubs = details["dubs"].as_array().map(Vec::as_slice).unwrap_or_default();
     let languages = if dubs.len() > 1 {
         dubs.iter()
             .filter_map(|d| {
@@ -296,10 +346,9 @@ pub async fn get_movie_subject(title: String, year: Option<u32>) -> Result<Movie
     Ok(MovieSubject { subject_id, languages })
 }
 
-fn format_size(bytes_str: &str) -> String {
-    let bytes: f64 = bytes_str.parse().unwrap_or(0.0);
-    let mb = bytes / 1024.0 / 1024.0;
-    if bytes <= 0.0 {
+fn format_size(bytes: u64) -> String {
+    let mb = bytes as f64 / 1024.0 / 1024.0;
+    if bytes == 0 {
         "Unknown size".to_string()
     } else if mb > 1024.0 {
         format!("{:.1} GB", mb / 1024.0)
@@ -325,7 +374,7 @@ pub(crate) fn extract_stream_options(subject_id: &str, items: &[serde_json::Valu
                 resource_link: item["resourceLink"].as_str().filter(|link| !is_deprecation_notice_url(link))?.to_string(),
                 resolution: item["resolution"].as_u64().unwrap_or(0),
                 codec: item["codecName"].as_str().unwrap_or("unknown").to_uppercase(),
-                size: format_size(item["size"].as_str().unwrap_or("0")),
+                size: format_size(item["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0)),
                 // moviebox-tui's releases_to_moviebox_json() hardcodes
                 // uploadBy to the literal string "4KHDHub" for every 4KHDHub
                 // release, so two different releases at the same
@@ -370,7 +419,7 @@ async fn play_info_options(
     // Subtitles are keyed by the /resource items' resourceId; asking for
     // play-info's own stream id returns none.
     let caption_resource_id = items.iter().find_map(|item| item["resourceId"].as_str()).unwrap_or_default().to_string();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     moviebox_play_info_json_to_releases(&json, season, episode, client.user_agent())
         .into_iter()
         .filter_map(|release| {
@@ -382,9 +431,9 @@ async fn play_info_options(
             }
             Some(StreamOption {
                 resource_link: mirror.resolver_url,
-                resolution: release.quality.as_deref().and_then(|q| q.trim_end_matches('p').parse().ok()).unwrap_or(0),
+                resolution: quality_resolution(release.quality.as_deref()),
                 codec: release.codec.unwrap_or_else(|| "unknown".to_string()).to_uppercase(),
-                size: format_size(&release.size_bytes.unwrap_or(0).to_string()),
+                size: format_size(release.size_bytes.unwrap_or(0)),
                 uploader: "MovieBox (adaptive)".to_string(),
                 subject_id: subject_id.to_string(),
                 resource_id: caption_resource_id.clone(),
@@ -397,8 +446,10 @@ async fn play_info_options(
 }
 
 // Best-effort: subtitles are a nice-to-have, so any failure here just means
-// mpv opens without external sub tracks rather than failing playback.
-async fn fetch_caption_urls(client: &MovieBoxClient, subject_id: &str, resource_id: &str) -> Vec<String> {
+// mpv opens without external sub tracks rather than failing playback. Each
+// comes with its language name, which is what the player's subtitle menu
+// shows (the URL's filename otherwise).
+async fn fetch_caption_urls(client: &MovieBoxClient, subject_id: &str, resource_id: &str) -> Vec<(String, Option<String>)> {
     if resource_id.is_empty() {
         return vec![];
     }
@@ -406,11 +457,15 @@ async fn fetch_caption_urls(client: &MovieBoxClient, subject_id: &str, resource_
         .get_ext_captions(subject_id, resource_id)
         .await
         .ok()
-        .and_then(|json| json["extCaptions"].as_array().cloned())
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c["url"].as_str().map(|s| s.to_string()))
-        .collect()
+        .map(|json| {
+            json["extCaptions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| Some((c["url"].as_str()?.to_string(), c["lanName"].as_str().map(str::to_string))))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 // mpv is bundled as a Tauri sidecar (see tauri.conf.json's externalBin and
@@ -424,12 +479,13 @@ async fn fetch_caption_urls(client: &MovieBoxClient, subject_id: &str, resource_
 
 // Every subtitle track gets its own --sub-file so mpv adds them all as
 // external sub tracks; mpv's own `j`/`J` cycles between them, so there's no
-// need for a subtitle picker in the GUI.
-fn spawn_mpv(
+// need for a subtitle picker in the GUI. mpv renders inside Trela's window
+// (embed.rs), not a window of its own.
+pub(crate) fn spawn_mpv(
     app: &AppHandle,
     url: &str,
     window_title: &str,
-    sub_files: &[String],
+    sub_files: &[(String, Option<String>)],
     headers: &[(String, String)],
     start_seconds: Option<f64>,
     watch_id: String,
@@ -447,7 +503,9 @@ fn spawn_mpv(
     if let Some(start) = start_seconds {
         sidecar = sidecar.arg(format!("--start={start}"));
     }
-    let tracking = crate::mpv_progress::TrackingSetup::new();
+    let session = crate::embed::begin(app, std::time::Duration::from_secs(20));
+    sidecar = sidecar.args(session.mpv_args());
+    let tracking = crate::mpv_progress::TrackingSetup::new(&session.pipe);
     if let Some(setup) = &tracking {
         sidecar = sidecar.args(setup.mpv_args());
     }
@@ -482,12 +540,20 @@ fn spawn_mpv(
             },
         ]);
     }
-    for sub in sub_files {
-        sidecar = sidecar.arg(format!("--sub-file={}", sub));
+    // Titled ones are added over IPC once mpv is up: --sub-file can't carry
+    // a title, `sub-add` can ("auto" = add without selecting).
+    for (sub, title) in sub_files {
+        match title {
+            Some(title) => crate::embed::on_start(&session, serde_json::json!(["sub-add", sub, "auto", title])),
+            None => sidecar = sidecar.arg(format!("--sub-file={}", sub)),
+        }
     }
     sidecar = sidecar.arg(url);
 
-    let (rx, _child) = sidecar.spawn().map_err(|e| format!("Failed to launch mpv: {}", e))?;
+    let (rx, _child) = sidecar.spawn().map_err(|e| {
+        crate::embed::abandon(app, &session);
+        format!("Failed to launch mpv: {}", e)
+    })?;
     crate::mpv_progress::track(app.clone(), rx, tracking, watch_id);
     Ok(())
 }
@@ -519,27 +585,6 @@ pub async fn get_stream_options(
         return Err("No playable source found for this title/episode.".to_string());
     }
     Ok(options)
-}
-
-#[tauri::command]
-pub async fn get_subtitle_options(subject_id: String, resource_id: String) -> Result<Vec<SubtitleOption>, String> {
-    let client = get_client().await?;
-    let captions = client
-        .get_ext_captions(&subject_id, &resource_id)
-        .await
-        .map_err(|e| format!("Failed to fetch subtitles: {:?}", e))?;
-
-    Ok(captions["extCaptions"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|c| {
-            let url = c["url"].as_str()?.to_string();
-            let language = c["lanName"].as_str().unwrap_or("Unknown").to_string();
-            Some(SubtitleOption { url, language })
-        })
-        .collect())
 }
 
 #[tauri::command]
@@ -602,11 +647,15 @@ pub async fn start_download(
     season: u32,
     episode: u32,
     window_title: String,
-    subtitle_url: Option<String>,
+    subject_id: String,
+    resource_id: String,
 ) -> Result<(), String> {
     let client = get_client().await?;
     let http_client = client.http_client().clone();
     let destination = download_destination(&title, season, episode);
+    // Every subtitle the stream offers, saved next to the video as
+    // "<name>.<language>.srt" — same choice as streaming, in the player's CC menu.
+    let captions = fetch_caption_urls(&client, &subject_id, &resource_id).await;
 
     tokio::spawn(async move {
         if let Some(parent) = destination.parent() {
@@ -619,17 +668,23 @@ pub async fn start_download(
             }
         }
 
-        let mut sub_files = Vec::new();
-        if let Some(subtitle_url) = subtitle_url {
-            let subtitle_path = destination.with_extension("srt");
-            if let Ok(response) = http_client.get(&subtitle_url).send().await {
-                if let Ok(bytes) = response.bytes().await {
-                    if tokio::fs::write(&subtitle_path, &bytes).await.is_ok() {
-                        sub_files.push(subtitle_path.to_string_lossy().into_owned());
-                    }
-                }
+        // A failed subtitle fetch isn't fatal — the video download still proceeds without it.
+        let mut sub_files: Vec<(String, Option<String>)> = Vec::new();
+        for (i, (url, language)) in captions.into_iter().enumerate() {
+            let tag = language.as_deref().map(safe_file_stem).filter(|t| !t.is_empty()).unwrap_or_else(|| format!("sub{}", i + 1));
+            // Two captions can share a language name (e.g. two "English"
+            // uploads); numbered so the second doesn't overwrite the first.
+            let mut subtitle_path = destination.with_extension(format!("{tag}.srt"));
+            let mut n = 2;
+            while sub_files.iter().any(|(path, _)| std::path::Path::new(path) == subtitle_path) {
+                subtitle_path = destination.with_extension(format!("{tag}{n}.srt"));
+                n += 1;
             }
-            // A failed subtitle fetch isn't fatal — the video download still proceeds without it.
+            let Ok(response) = http_client.get(&url).send().await else { continue };
+            let Ok(bytes) = response.bytes().await else { continue };
+            if tokio::fs::write(&subtitle_path, &bytes).await.is_ok() {
+                sub_files.push((subtitle_path.to_string_lossy().into_owned(), language));
+            }
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -709,7 +764,7 @@ pub async fn clear_downloads() -> Result<String, String> {
     tokio::fs::remove_dir_all(&base)
         .await
         .map_err(|e| format!("Failed to clear downloads: {}", e))?;
-    Ok(format!("Cleared {} file(s), {}.", file_count, format_size(&total_bytes.to_string())))
+    Ok(format!("Cleared {} file(s), {}.", file_count, format_size(total_bytes)))
 }
 
 #[cfg(test)]

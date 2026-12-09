@@ -1,5 +1,5 @@
 use rand::Rng;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::Command;
@@ -14,13 +14,30 @@ pub fn http_client() -> reqwest::Client {
     CLIENT.get_or_init(reqwest::Client::new).clone()
 }
 
+/// `Command::new` for every child process Trela spawns. Release builds use
+/// the "windows" subsystem (see main.rs), so there's no console for a console
+/// child (ani-cli.cmd -> cmd.exe -> bash, `where`, curl) to inherit and
+/// Windows pops up a fresh cmd window for each one. Dev builds are console
+/// apps, which is why this never showed up under `tauri dev`.
+pub fn command(program: impl AsRef<OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Finds an executable on PATH, trying each candidate name in order.
 /// Windows needs the exact .exe/.cmd/.bat variant since `where` won't
 /// resolve a bare extensionless script.
 pub fn find_exe(names: &[&str]) -> Option<String> {
     let finder = if cfg!(target_os = "windows") { "where" } else { "which" };
     for name in names {
-        if let Ok(output) = Command::new(finder).arg(name).output() {
+        if let Ok(output) = command(finder).arg(name).output() {
             if output.status.success() {
                 if let Some(line) = String::from_utf8_lossy(&output.stdout).lines().next() {
                     return Some(line.trim().to_string());
@@ -117,6 +134,11 @@ where
     }
 
     Err(last_err)
+}
+
+/// Seconds since the Unix epoch (0 for a clock set before it).
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 /// Picks a pseudo-random integer in `0..bound` (0 if `bound` is 0) — good

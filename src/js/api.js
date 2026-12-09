@@ -1,10 +1,10 @@
-const invoke = (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke)
-  || (window.__TAURI__ && window.__TAURI__.invoke)
-  || (window.__TAURI__ && window.__TAURI__.tauri && window.__TAURI__.tauri.invoke)
-  || (() => { throw new Error('Tauri invoke not available'); });
+// withGlobalTauri (tauri.conf.json) exposes the Tauri 2 API as window.__TAURI__.
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
 
-const listen = (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen)
-  || (() => { throw new Error('Tauri event listen not available'); });
+// <select> values and optional numbers arrive as strings/empty — Tauri's IPC
+// won't coerce "28" -> 28 for a Rust u64/u32 itself.
+const num = (v) => (v ? Number(v) : undefined);
 
 // Download progress/completion/failure arrive as events, not an invoke()
 // return value, since a download can run for minutes and the command
@@ -17,7 +17,6 @@ export const api = {
   searchAnimeMeta: (query) => invoke('search_anime', { query }),
   getSeasonalAnime: (genre) => invoke('get_seasonal_anime', { genre: genre || undefined }),
   getSeasonalAnimeBy: (year, season, genre) => invoke('get_seasonal_anime_by', { year, season, genre: genre || undefined }),
-  getSeasonList: () => invoke('get_season_list', {}),
   getTrendingAnime: () => invoke('get_trending_anime', {}),
   getRecentEpisodes: () => invoke('get_recent_episodes', {}),
   getAnimeInfo: (title) => invoke('get_anime_info', { title }),
@@ -45,12 +44,10 @@ export const api = {
   searchMovies: (query, apiKey, page) => invoke('search_movies', { query, apiKey, page: page || 1 }),
   getGenres: (mediaType, apiKey) => invoke('get_genres', { mediaType, apiKey }),
   getTrendingMoviesTv: (apiKey) => invoke('get_trending_movies_tv', { apiKey }),
-  // genreId/year come from <select> elements, so they arrive as strings even
-  // though Rust expects u64/u32 — Tauri's IPC won't coerce "28" -> 28 itself.
   discoverMedia: (mediaType, genreId, year, apiKey, page) =>
-    invoke('discover_media', { mediaType, genreId: genreId ? Number(genreId) : undefined, year: year ? Number(year) : undefined, apiKey, page: page || 1 }),
+    invoke('discover_media', { mediaType, genreId: num(genreId), year: num(year), apiKey, page: page || 1 }),
   getRandomMedia: (mediaType, genreId, apiKey) =>
-    invoke('get_random_media', { mediaType, genreId: genreId ? Number(genreId) : undefined, apiKey }),
+    invoke('get_random_media', { mediaType, genreId: num(genreId), apiKey }),
   getRecommendations: (mediaType, tmdbId, apiKey) => invoke('get_recommendations', { mediaType, tmdbId, apiKey }),
   getTvSeasons: (tmdbId, apiKey) => invoke('get_tv_seasons', { tmdbId, apiKey }),
   getSeasonEpisodes: (tmdbId, seasonNumber, apiKey) => invoke('get_season_episodes', { tmdbId, seasonNumber, apiKey }),
@@ -59,21 +56,34 @@ export const api = {
   // years (e.g. more than one "Spider-Man" animated series) — see
   // find_playable_subject/find_playable_release in the backend.
   getStreamOptions: (title, season, episode, subjectId, year) =>
-    invoke('get_stream_options', { title, season, episode, subjectId, year: year ? Number(year) : undefined }),
+    invoke('get_stream_options', { title, season, episode, subjectId, year: num(year) }),
   playStream: (resourceLink, windowTitle, subjectId, resourceId, headers, startSeconds, watchId) =>
     invoke('play_stream', { resourceLink, windowTitle, subjectId, resourceId, headers, startSeconds: startSeconds || undefined, watchId }),
-  getMovieSubject: (title, year) => invoke('get_movie_subject', { title, year: year ? Number(year) : undefined }),
-  getSubtitleOptions: (subjectId, resourceId) => invoke('get_subtitle_options', { subjectId, resourceId }),
-  startDownload: (resourceLink, title, season, episode, windowTitle, subtitleUrl) =>
-    invoke('start_download', { resourceLink, title, season, episode, windowTitle, subtitleUrl: subtitleUrl || undefined }),
+  getMovieSubject: (title, year) => invoke('get_movie_subject', { title, year: num(year) }),
+  startDownload: (resourceLink, title, season, episode, windowTitle, subjectId, resourceId) =>
+    invoke('start_download', { resourceLink, title, season, episode, windowTitle, subjectId, resourceId }),
   getDownloadsInfo: () => invoke('get_downloads_info', {}),
   clearDownloads: () => invoke('clear_downloads', {}),
   // Alternate source to MovieBox for movie/series playback.
   getFourkStreamOptions: (title, season, episode, year) =>
-    invoke('get_fourk_stream_options', { title, season, episode, year: year ? Number(year) : undefined }),
+    invoke('get_fourk_stream_options', { title, season, episode, year: num(year) }),
   // releases: chosen quality first, then the other quality/codec options as
   // fallback — 4KHDHub's mirrors are third-party file hosts that go down
   // independently per-release, so the backend tries each in order.
   playFourkStream: (releases, windowTitle, startSeconds, watchId) =>
     invoke('play_fourk_stream', { releases, windowTitle, startSeconds: startSeconds || undefined, watchId }),
+  // Embedded player (embed.rs): where the video slot is on screen (physical
+  // pixels; null hides the video), stop, and window fullscreen.
+  playerSetBounds: (bounds) => invoke('player_set_bounds', { bounds }),
+  // One raw mpv IPC command for the playing session, e.g. ['seek', -10].
+  playerCommand: (...args) => invoke('player_command', { args }),
+  playerStop: () => invoke('player_stop', {}),
+  playerSetFullscreen: (fullscreen) => invoke('player_set_fullscreen', { fullscreen }),
+  // In-app updates (updater.rs). checkForUpdate resolves to null when up to
+  // date; installUpdate reports 'update-progress' events, then Trela restarts.
+  getAppVersion: () => invoke('get_app_version', {}),
+  checkForUpdate: () => invoke('check_for_update', {}),
+  installUpdate: () => invoke('install_update', {}),
+  // Over the video only (the host window draws its own cursor).
+  playerSetCursorHidden: (hidden) => invoke('player_set_cursor_hidden', { hidden }),
 };

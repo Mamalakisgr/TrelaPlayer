@@ -50,6 +50,17 @@
         </div>
       </div>
 
+      <div id="update-banner" class="update-banner hidden" role="status" aria-live="polite">
+        <div class="update-banner-text">
+          <strong>Update available</strong>
+          <span id="update-banner-message"></span>
+        </div>
+        <div class="update-banner-actions">
+          <button id="update-banner-later" type="button" class="btn btn-secondary">Later</button>
+          <button id="update-banner-install" type="button" class="btn btn-primary">Update &amp; Restart</button>
+        </div>
+      </div>
+
       <div class="content">
         <main class="main-area">
           <section id="view-home" class="view">
@@ -201,11 +212,11 @@
               <div class="section-row">
                 <h3 class="sidebar-heading">Trending Movies</h3>
                 <div class="slide-nav-group">
-                  <button class="slide-nav" data-target="trendingMovies" data-dir="-1" aria-label="Previous">&#8249;</button>
-                  <button class="slide-nav" data-target="trendingMovies" data-dir="1" aria-label="Next">&#8250;</button>
+                  <button class="slide-nav" data-target="movie-trending" data-dir="-1" aria-label="Previous">&#8249;</button>
+                  <button class="slide-nav" data-target="movie-trending" data-dir="1" aria-label="Next">&#8250;</button>
                 </div>
               </div>
-              <div class="slide-viewport"><div id="trending-movies-track" class="slide-track"></div></div>
+              <div class="slide-viewport"><div id="movie-trending-track" class="slide-track"></div></div>
             </div>
 
             <div id="movie-genre-rows"></div>
@@ -236,11 +247,11 @@
               <div class="section-row">
                 <h3 class="sidebar-heading">Trending Series</h3>
                 <div class="slide-nav-group">
-                  <button class="slide-nav" data-target="trendingSeries" data-dir="-1" aria-label="Previous">&#8249;</button>
-                  <button class="slide-nav" data-target="trendingSeries" data-dir="1" aria-label="Next">&#8250;</button>
+                  <button class="slide-nav" data-target="series-trending" data-dir="-1" aria-label="Previous">&#8249;</button>
+                  <button class="slide-nav" data-target="series-trending" data-dir="1" aria-label="Next">&#8250;</button>
                 </div>
               </div>
-              <div class="slide-viewport"><div id="trending-series-track" class="slide-track"></div></div>
+              <div class="slide-viewport"><div id="series-trending-track" class="slide-track"></div></div>
             </div>
 
             <div id="series-genre-rows"></div>
@@ -303,9 +314,76 @@
                 <button type="button" class="back-btn watch-back-link" data-back="details" id="watching-back-btn">&larr; Back</button>
 
                 <div class="watch-player" id="watch-player">
+                  <!-- mpv renders into a native window kept lined up over this slot (see embed.rs) -->
+                  <div class="watch-video" id="watch-video"></div>
+                  <!-- HTML can't be drawn over the native video, so the controls sit under it
+                       (open menus get a hole cut in the video, see embed.rs) -->
+                  <div class="player-controls" id="player-controls">
+                    <div class="pc-time-row">
+                      <span class="pc-time" id="pc-time-cur">0:00</span>
+                      <span class="pc-chip hidden" id="pc-ep-chip"></span>
+                      <span class="pc-buffering hidden" id="pc-buffering"><span class="pc-spinner" aria-hidden="true"></span>Buffering</span>
+                      <span class="pc-time pc-time-dur" id="pc-time-dur">--:--</span>
+                    </div>
+                    <div class="pc-seek" id="pc-seek-wrap">
+                      <div class="pc-seek-track" aria-hidden="true">
+                        <div class="pc-seek-buffered" id="pc-buffered"></div>
+                        <div class="pc-seek-played" id="pc-played"></div>
+                        <div class="pc-chapters" id="pc-chapters"></div>
+                      </div>
+                      <input type="range" id="pc-seek" class="pc-seek-input" min="0" max="0" step="0.1" value="0" aria-label="Seek" />
+                      <span class="pc-seek-tip hidden" id="pc-seek-tip"></span>
+                    </div>
+                    <div class="pc-row">
+                      <div class="pc-group">
+                        <button id="pc-back" type="button" class="pc-btn pc-btn-sm" title="Back 10 seconds (&#8592;)" aria-label="Back 10 seconds">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12a8 8 0 1 0 2.4-5.7L4 8.6"/><path d="M4 4v4.6h4.6"/></svg>
+                        </button>
+                        <button id="pc-play" type="button" class="pc-btn pc-btn-play" title="Pause (Space)" aria-label="Pause"></button>
+                        <button id="pc-fwd" type="button" class="pc-btn pc-btn-sm" title="Forward 10 seconds (&#8594;)" aria-label="Forward 10 seconds">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.4-5.7L20 8.6"/><path d="M20 4v4.6h-4.6"/></svg>
+                        </button>
+                        <button id="pc-next" type="button" class="pc-btn hidden" title="Next episode" aria-label="Next episode">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M5 4.5v15L16 12z"/><path d="M19.5 4.5v15"/></svg>
+                        </button>
+                        <div class="pc-volume">
+                          <button id="pc-mute" type="button" class="pc-btn" title="Mute (M)" aria-label="Mute"></button>
+                          <input type="range" id="pc-volume" class="pc-volume-input" min="0" max="100" step="1" value="100" aria-label="Volume" />
+                        </div>
+                        <div class="pc-title">
+                          <span class="pc-title-sub" id="pc-title-sub"></span>
+                          <span class="pc-title-main" id="pc-title-main"></span>
+                        </div>
+                      </div>
+                      <div class="pc-group pc-group-end">
+                        <div class="pc-menu-anchor">
+                          <button id="pc-sub-btn" type="button" class="pc-btn" title="Subtitles" aria-label="Subtitles" aria-haspopup="menu" data-menu="pc-sub-menu">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M6.5 11.5h3M12 11.5h5.5M6.5 15h7M16 15h1.5"/></svg>
+                          </button>
+                          <div class="pc-menu hidden" id="pc-sub-menu" role="menu" aria-label="Subtitles"></div>
+                        </div>
+                        <div class="pc-menu-anchor hidden" id="pc-audio-anchor">
+                          <button id="pc-audio-btn" type="button" class="pc-btn" title="Audio track" aria-label="Audio track" aria-haspopup="menu" data-menu="pc-audio-menu">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 10.5v3M7 7v10M11 4v16M15 8v8M19 10.5v3"/></svg>
+                          </button>
+                          <div class="pc-menu hidden" id="pc-audio-menu" role="menu" aria-label="Audio track"></div>
+                        </div>
+                        <div class="pc-menu-anchor">
+                          <button id="pc-settings-btn" type="button" class="pc-btn" title="Playback speed" aria-label="Settings" aria-haspopup="menu" data-menu="pc-settings-menu">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+                          </button>
+                          <div class="pc-menu hidden" id="pc-settings-menu" role="menu" aria-label="Playback speed"></div>
+                        </div>
+                        <button id="player-stop-btn" type="button" class="pc-btn" title="Stop" aria-label="Stop">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>
+                        </button>
+                        <button id="player-fullscreen-btn" type="button" class="pc-btn" title="Fullscreen (F, double-click)" aria-label="Fullscreen"></button>
+                      </div>
+                    </div>
+                  </div>
                   <div class="watch-player-glow" aria-hidden="true"></div>
                   <div class="watch-player-launch">
-                    <button id="play-btn" type="button" class="player-play-circle" aria-label="Play in mpv" title="Play in mpv">
+                    <button id="play-btn" type="button" class="player-play-circle" aria-label="Play" title="Play">
                       <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
                     </button>
                     <div class="watch-status-line" id="watch-status-line">
@@ -357,13 +435,6 @@
                     <div class="watch-field hidden" id="watch-language-wrap">
                       <span class="watch-field-label">Language</span>
                       <select id="watch-language-select" class="input"></select>
-                    </div>
-
-                    <div class="watch-field hidden" id="watch-subtitle-wrap">
-                      <span class="watch-field-label">Subtitle</span>
-                      <select id="watch-subtitle-select" class="input">
-                        <option value="">None</option>
-                      </select>
                     </div>
 
                     <div class="watch-field watch-field-wide hidden" id="download-wrap">
@@ -419,8 +490,16 @@
             </div>
 
             <div class="settings-section">
-              <h3 class="section-heading">About</h3>
-              <p class="muted-block">Built with Tauri (Rust) and modern web technologies.</p>
+              <h3 class="section-heading">Trela <span id="app-version" class="version-tag"></span></h3>
+              <p class="muted-block">
+                Trela checks for a new version each time it starts. Updating downloads the new version, installs it
+                and restarts Trela — your lists, progress and settings stay as they are.
+              </p>
+              <div class="search-inline">
+                <button id="check-update-btn" type="button" class="btn btn-secondary">Check for Updates</button>
+                <button id="install-update-btn" type="button" class="btn btn-primary hidden">Update &amp; Restart</button>
+              </div>
+              <p id="app-update-status" class="update-status"></p>
             </div>
 
             <div class="settings-section">

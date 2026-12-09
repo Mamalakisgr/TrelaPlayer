@@ -1,11 +1,12 @@
 use crate::models::StreamOption;
-use crate::movplayer::extract_stream_options;
+use crate::movplayer::{
+    extract_stream_options, first_with_resources, parse_year, quality_resolution, search_with_year_retry, spawn_mpv, year_rank,
+};
 use moviebox_tui::providers::fourkhdhub::FourKHdHubClient;
 use moviebox_tui::providers::models::{CatalogItem, MediaType, Release, ResolutionIntent};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use tauri::AppHandle;
-use tauri_plugin_shell::ShellExt;
 
 // Deliberately NOT cached as a long-lived singleton (unlike MovieBoxClient,
 // which is worth caching because its .init() does a real auth handshake).
@@ -21,23 +22,13 @@ fn get_client() -> Result<FourKHdHubClient, String> {
     FourKHdHubClient::new().map_err(|e| format!("Failed to create 4KHDHub client: {:?}", e))
 }
 
-// CatalogItem.year is a plain year string (e.g. "1994"), unlike MovieBox's
-// full releaseDate — parsed the same way for the same reason: an exact
-// title match is common across unrelated shows sharing a name (e.g. more
-// than one cartoon plainly titled "Spider-Man"), while a year mismatch (when
-// both sides actually know a year) reliably points at the wrong show.
+// See parse_year in movplayer.rs for why the year matters.
 fn item_year(item: &CatalogItem) -> Option<i32> {
-    item.year.as_deref()?.split('-').next()?.parse().ok()
+    parse_year(item.year.as_deref()?)
 }
 
 fn rank_item(item: &CatalogItem, title: &str, expected_year: Option<u32>) -> (u8, u8) {
-    let year_rank = match (expected_year, item_year(item)) {
-        (Some(e), Some(a)) if (a - e as i32).abs() <= 1 => 0,
-        (Some(_), Some(_)) => 2,
-        _ => 1,
-    };
-    let title_rank = if item.title == title { 0 } else { 1 };
-    (year_rank, title_rank)
+    (year_rank(expected_year, item_year(item)), if item.title == title { 0 } else { 1 })
 }
 
 fn normalize_words(s: &str) -> std::collections::HashSet<String> {
@@ -64,28 +55,15 @@ fn title_plausibly_matches(candidate_title: &str, query_title: &str) -> bool {
     query_words.intersection(&candidate_words).count() * 2 >= query_words.len()
 }
 
-// Mirrors search_candidates in movplayer.rs: a bare-title search only
-// returns 4KHDHub's own single page of "most relevant" results, which can
-// bury (or omit) the right listing when a title has been reused across
-// unrelated shows — a year-qualified query re-ranks their own search
-// instead. Only fired when the plain search doesn't already have a
-// year-matching candidate, and pooled (deduped by id) rather than replacing
-// the original results.
 async fn search_candidates(client: &FourKHdHubClient, title: &str, expected_year: Option<u32>) -> Result<Vec<CatalogItem>, String> {
-    let mut items = client.search(title).await.map_err(|e| format!("Search failed: {:?}", e))?;
-
-    if let Some(year) = expected_year {
-        let has_year_match = items.iter().any(|i| matches!(item_year(i), Some(a) if (a - year as i32).abs() <= 1));
-        if !has_year_match {
-            let year_query = format!("{} {}", title, year);
-            if let Ok(more) = client.search(&year_query).await {
-                let mut seen: std::collections::HashSet<String> = items.iter().map(|i| i.id.value.clone()).collect();
-                items.extend(more.into_iter().filter(|item| seen.insert(item.id.value.clone())));
-            }
-        }
-    }
-
-    Ok(items)
+    search_with_year_retry(
+        title,
+        expected_year,
+        |query| async move { client.search(&query).await.map_err(|e| format!("Search failed: {:?}", e)) },
+        |item: &CatalogItem| Some(item.id.value.clone()),
+        item_year,
+    )
+    .await
 }
 
 // 4KHDHub can list the same title more than once too (e.g. different shows
@@ -147,24 +125,23 @@ async fn find_playable_release(
         .filter(|i| {
             i.media_type == wanted_type
                 && title_plausibly_matches(&i.title, title)
-                && !matches!((expected_year, item_year(i)), (Some(e), Some(a)) if (a - e as i32).abs() > 1)
+                && year_rank(expected_year, item_year(i)) < 2
         })
         .collect();
     ranked.sort_by_key(|i| rank_item(i, title, expected_year));
 
-    let mut fallback: Option<(String, Vec<Release>)> = None;
-    for item in ranked.into_iter().take(8) {
-        let Ok(releases) = client.releases(&item.id.value, season, episode).await else { continue };
+    // Collected for the same async Send-check reason as find_playable_subject's.
+    let ids: Vec<String> = ranked.into_iter().map(|i| i.id.value.clone()).collect();
+    let found = first_with_resources(ids, |id| async move {
+        client.releases(&id, season, episode).await.map_err(|e| format!("{:?}", e))
+    })
+    .await;
+    if let Some((id, releases)) = &found {
         if !releases.is_empty() {
-            cache.lock().unwrap().insert(key, item.id.value.clone());
-            return Ok((item.id.value.clone(), releases));
-        }
-        if fallback.is_none() {
-            fallback = Some((item.id.value.clone(), releases));
+            cache.lock().unwrap().insert(key, id.clone());
         }
     }
-
-    fallback.ok_or_else(|| format!("4KHDHub doesn't have a matching source for \"{}\" — try switching to MovieBox.", title))
+    found.ok_or_else(|| format!("4KHDHub doesn't have a matching source for \"{}\" — try switching to MovieBox.", title))
 }
 
 // moviebox-tui 0.1.14 shipped a releases_to_moviebox_json() that converted
@@ -184,7 +161,7 @@ fn release_to_moviebox_json(index: usize, release: &Release) -> serde_json::Valu
     // resolution" release as a plausible-looking wrong one here. This keeps
     // the old bridge function's default of 0, which sorts/groups as a
     // distinct, honestly-unknown bucket instead.
-    let resolution = release.quality.as_deref().and_then(|q| q.trim_end_matches('p').parse::<u64>().ok()).unwrap_or_default();
+    let resolution = quality_resolution(release.quality.as_deref());
     serde_json::json!({
         "resourceId": format!("fourk-{}", index),
         "resourceLink": release.mirrors.first().map(|m| m.resolver_url.clone()),
@@ -289,42 +266,10 @@ pub async fn play_fourk_stream(
         }
     };
 
-    // mpv runs as a bundled sidecar (see movplayer.rs's spawn_mpv for why —
-    // same reasoning applies to this provider).
-    let mut sidecar = app.shell().sidecar("mpv").map_err(|e| format!("Failed to resolve bundled mpv: {}", e))?;
-    sidecar = sidecar.arg(format!("--force-media-title={}", window_title));
-    if let Some(start) = start_seconds {
-        sidecar = sidecar.arg(format!("--start={start}"));
-    }
-    let tracking = crate::mpv_progress::TrackingSetup::new();
-    if let Some(setup) = &tracking {
-        sidecar = sidecar.args(setup.mpv_args());
-    }
-    // See spawn_mpv in movplayer.rs for why: mpv's default demuxer cache is
-    // sized for local files, not a multi-GB remote episode through a
-    // third-party mirror, and underruns (mpv pauses on those by default)
-    // show up as "slow"/stuttery playback. The reconnect option matters even
-    // more here than for MovieBox — hubcloud/hubdrive mirrors are more prone
-    // to mid-stream hiccups, and without it a dropped connection just hangs
-    // instead of resuming, which looks like a freeze no matter how small the
-    // file is.
-    sidecar = sidecar.args([
-        "--cache=yes",
-        "--demuxer-max-bytes=500MiB",
-        "--demuxer-max-back-bytes=150MiB",
-        "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_at_eof=1,reconnect_delay_max=5",
-    ]);
-    if !source.headers.is_empty() {
-        let header_str = source.headers.iter().map(|(k, v)| format!("{}: {}", k, v)).collect::<Vec<_>>().join(",");
-        sidecar = sidecar.arg(format!("--http-header-fields={}", header_str));
-    }
-    if let Some(sub) = &source.subtitle {
-        sidecar = sidecar.arg(format!("--sub-file={}", sub));
-    }
-    sidecar = sidecar.arg(&source.url);
-
-    let (rx, _child) = sidecar.spawn().map_err(|e| format!("Failed to launch mpv: {}", e))?;
-    crate::mpv_progress::track(app.clone(), rx, tracking, watch_id);
-
+    // Same launch as MovieBox's (cache sizing, reconnect, progress tracking);
+    // the reconnect option matters even more here, hubcloud/hubdrive mirrors
+    // being more prone to mid-stream hiccups.
+    let subs: Vec<(String, Option<String>)> = source.subtitle.iter().map(|url| (url.clone(), None)).collect();
+    spawn_mpv(&app, &source.url, &window_title, &subs, &source.headers, start_seconds, watch_id)?;
     Ok(format!("Playing \"{}\"", window_title))
 }

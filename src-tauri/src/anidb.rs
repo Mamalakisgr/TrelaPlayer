@@ -1,6 +1,5 @@
 use crate::models::{Episode, ResolvedAnime};
-use crate::procutil::{find_tool, ANIME_SETUP_HINT};
-use std::process::Command;
+use crate::procutil::{command, find_tool, ANIME_SETUP_HINT};
 
 // ani-cli itself searches hianime.at (as of ani-cli 5.1.1 — it has already
 // switched providers twice before this: AllAnime -> anidb.app -> hianime.at,
@@ -35,7 +34,7 @@ fn curl_impersonate_path() -> String {
 // switches without needing to change.
 fn curl_impersonate_get(url: &str) -> Result<String, String> {
     let path = curl_impersonate_path();
-    let output = Command::new(&path)
+    let output = command(&path)
         .args([
             "--ciphers",
             "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA",
@@ -150,12 +149,13 @@ fn parse_search_results(html: &str) -> Vec<(String, String)> {
     results
 }
 
+// `query` is already normalized (spaces as '+') — the same string ani-cli
+// later gets, so its own search sees exactly what this one did.
 fn search_anime(query: &str) -> Result<Vec<(String, String)>, String> {
-    let normalized_query = query.trim().replace(' ', "+");
-    if normalized_query.is_empty() {
+    if query.is_empty() {
         return Ok(Vec::new());
     }
-    let html = curl_impersonate_get(&format!("{}/search?keyword={}", BASE_URL, normalized_query))?;
+    let html = curl_impersonate_get(&format!("{}/search?keyword={}", BASE_URL, query))?;
     Ok(parse_search_results(&html))
 }
 
@@ -174,7 +174,7 @@ fn parse_episode_html(raw: &str) -> Vec<Episode> {
     for chunk in unescaped.split("ep-item").skip(1) {
         let Some(after_marker) = chunk.split_once("data-number=\"").map(|(_, rest)| rest) else { continue };
         let Some((number, _)) = after_marker.split_once('"') else { continue };
-        episodes.push(Episode { title: format!("Episode {}", number), number: number.to_string() });
+        episodes.push(Episode { number: number.to_string() });
     }
     episodes
 }
@@ -213,7 +213,7 @@ fn max_episode_number(episodes: &[Episode]) -> u64 {
 // step here is a synchronous curl-impersonate subprocess call.
 fn resolve_anime_blocking(title: String, expected_episodes: Option<u32>, is_releasing: bool) -> Result<Option<ResolvedAnime>, String> {
     let normalized_query = title.trim().replace(' ', "+");
-    let candidates = search_anime(&title)?;
+    let candidates = search_anime(&normalized_query)?;
     if candidates.is_empty() {
         return Ok(None);
     }
@@ -246,12 +246,13 @@ fn resolve_anime_blocking(title: String, expected_episodes: Option<u32>, is_rele
     }
 
     let fallback = results.first().cloned();
-    let mut latest: Option<(u32, Vec<Episode>)> = None;
-    for (index, episodes) in &results {
-        if !episodes.is_empty() && max_episode_number(episodes) > latest.as_ref().map(|(_, e)| max_episode_number(e)).unwrap_or(0) {
-            latest = Some((*index, episodes.clone()));
-        }
-    }
+    // rev(): max_by_key keeps the last maximum, so this keeps the earliest.
+    let latest = results
+        .iter()
+        .rev()
+        .filter(|(_, eps)| max_episode_number(eps) > 0)
+        .max_by_key(|(_, eps)| max_episode_number(eps))
+        .cloned();
 
     let chosen = if is_releasing { latest.or(fallback) } else { fallback };
     Ok(chosen.map(|(index, episodes)| ResolvedAnime { query: normalized_query, index, episodes }))
